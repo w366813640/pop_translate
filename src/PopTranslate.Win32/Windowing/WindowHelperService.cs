@@ -87,6 +87,73 @@ public sealed partial class WindowHelperService : IWindowHelperService
         return ClampPositionToWorkArea(anchorPoint, windowWidthPx, windowHeightPx, monitor.WorkArea, cursorOffsetPx);
     }
 
+    public ScreenPoint CalculatePopupPositionAvoidingBounds(
+        ScreenRect avoidBounds,
+        int windowWidthPx,
+        int windowHeightPx,
+        int gapPx = 12)
+    {
+        var centerPoint = new ScreenPoint(
+            avoidBounds.X + Math.Max(0, avoidBounds.Width) / 2,
+            avoidBounds.Y + Math.Max(0, avoidBounds.Height) / 2);
+        var monitor = GetMonitorAtPoint(centerPoint);
+        return PositionAvoidingRect(avoidBounds, windowWidthPx, windowHeightPx, monitor.WorkArea, gapPx);
+    }
+
+    public static ScreenPoint PositionAvoidingRect(
+        ScreenRect avoidBounds,
+        int width,
+        int height,
+        ScreenRect workArea,
+        int gapPx = 12)
+    {
+        if (workArea.IsEmpty)
+        {
+            return new ScreenPoint(workArea.X, workArea.Y);
+        }
+
+        var safeWidth = Math.Max(0, width);
+        var safeHeight = Math.Max(0, height);
+        var maxX = Math.Max(workArea.X, workArea.Right - safeWidth);
+        var maxY = Math.Max(workArea.Y, workArea.Bottom - safeHeight);
+
+        var rightX = avoidBounds.Right + gapPx;
+        if (rightX + safeWidth <= workArea.Right)
+        {
+            return new ScreenPoint(
+                Math.Max(workArea.X, rightX),
+                Math.Clamp(avoidBounds.Y, workArea.Y, maxY));
+        }
+
+        var leftX = avoidBounds.X - safeWidth - gapPx;
+        if (leftX >= workArea.X)
+        {
+            return new ScreenPoint(
+                Math.Min(maxX, leftX),
+                Math.Clamp(avoidBounds.Y, workArea.Y, maxY));
+        }
+
+        var belowY = avoidBounds.Bottom + gapPx;
+        if (belowY + safeHeight <= workArea.Bottom)
+        {
+            return new ScreenPoint(
+                Math.Clamp(avoidBounds.X, workArea.X, maxX),
+                Math.Max(workArea.Y, belowY));
+        }
+
+        var aboveY = avoidBounds.Y - safeHeight - gapPx;
+        if (aboveY >= workArea.Y)
+        {
+            return new ScreenPoint(
+                Math.Clamp(avoidBounds.X, workArea.X, maxX),
+                Math.Min(maxY, aboveY));
+        }
+
+        return new ScreenPoint(
+            Math.Clamp(workArea.Right - safeWidth - gapPx, workArea.X, maxX),
+            Math.Clamp(workArea.Bottom - safeHeight - gapPx, workArea.Y, maxY));
+    }
+
     public ScreenPoint CalculateCenteredWindowPosition(
         ScreenPoint referencePoint,
         int windowWidthPx,
