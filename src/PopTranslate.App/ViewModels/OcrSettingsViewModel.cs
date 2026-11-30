@@ -67,6 +67,9 @@ public sealed partial class OcrSettingsViewModel : ObservableObject
     public partial bool AutoMergeOcrLineBreaks { get; set; } = true;
 
     [ObservableProperty]
+    public partial bool EnableScreenshotOverlay { get; set; } = true;
+
+    [ObservableProperty]
     public partial string VisionBaseUrl { get; set; } = "https://api.openai.com/v1";
 
     [ObservableProperty]
@@ -129,6 +132,7 @@ public sealed partial class OcrSettingsViewModel : ObservableObject
             ActiveProviderIndex = (int)settings.Ocr.ActiveProvider;
             PromptModeIndex = (int)settings.Ocr.PromptMode;
             AutoMergeOcrLineBreaks = settings.Ocr.AutoMergeOcrLineBreaks;
+            EnableScreenshotOverlay = settings.Ocr.EnableScreenshotOverlay;
             VisionBaseUrl = settings.Ocr.VisionBaseUrl;
             VisionModel = settings.Ocr.VisionModel;
             VisionPrompt = string.IsNullOrWhiteSpace(settings.Ocr.VisionPrompt)
@@ -363,6 +367,15 @@ public sealed partial class OcrSettingsViewModel : ObservableObject
         }
     }
 
+    partial void OnEnableScreenshotOverlayChanged(bool value)
+    {
+        if (!_isLoading)
+        {
+            _isDirty = true;
+            _ = SaveOcrSettingsAsync();
+        }
+    }
+
     partial void OnSelectedPreferredLanguageChanged(OcrLanguageOption value)
     {
         if (!_isLoading && value is not null)
@@ -552,6 +565,7 @@ public sealed partial class OcrSettingsViewModel : ObservableObject
         },
         PreferredWindowsOcrLanguageTag = SelectedPreferredLanguage?.LanguageTag ?? string.Empty,
         AutoMergeOcrLineBreaks = AutoMergeOcrLineBreaks,
+        EnableScreenshotOverlay = EnableScreenshotOverlay,
         VisionBaseUrl = VisionBaseUrl?.Trim() ?? string.Empty,
         VisionModel = VisionModel?.Trim() ?? string.Empty,
         EncryptedVisionApiKey = string.IsNullOrWhiteSpace(VisionApiKeyPlaintext)
