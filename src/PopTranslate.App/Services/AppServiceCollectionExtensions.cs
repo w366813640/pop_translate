@@ -30,6 +30,9 @@ public static class AppServiceCollectionExtensions
         // SettingsWindow is transient so closing it tears down Mica and all XAML pages.
         services.AddSingleton<FloatingHoverIconWindow>();
         services.AddSingleton<TranslationPopupWindow>();
+        services.AddSingleton<ITranslationPopupHost>(sp => sp.GetRequiredService<TranslationPopupWindow>());
+        services.AddSingleton<ScreenshotTranslationOverlayWindow>();
+        services.AddSingleton<IScreenshotOverlayHost>(sp => sp.GetRequiredService<ScreenshotTranslationOverlayWindow>());
         services.AddTransient<SettingsWindow>();
 
         return services;

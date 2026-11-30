@@ -2,6 +2,7 @@ using PopTranslate.App.ViewModels;
 using PopTranslate.App.Windows;
 using PopTranslate.Core.Contracts;
 using PopTranslate.Core.Models;
+using PopTranslate.Win32.Screenshot;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
@@ -102,15 +103,23 @@ public sealed class AppCoordinator : IDisposable
     private readonly TrayIconHost _trayIconHost;
     private readonly TranslationPopupViewModel _popupViewModel;
     private readonly SettingsViewModel _settingsViewModel;
+    private readonly IScreenshotOverlayTranslationService? _screenshotOverlayTranslationService;
 
     private DispatcherQueue? _uiDispatcher;
     private DispatcherQueueTimer? _hoverMuteExpiryTimer;
     private DispatcherQueueTimer? _idleCleanupTimer;
     private DispatcherQueueTimer? _settingsTrimTimer;
     private CancellationTokenSource? _replaceTranslateCts;
+    private CancellationTokenSource? _overlayCts;
     private FloatingHoverIconWindow? _hoverIconWindow;
-    private TranslationPopupWindow? _popupWindow;
+    private ITranslationPopupHost? _popupWindow;
+    private IScreenshotOverlayHost? _screenshotOverlayHost;
     private SettingsWindow? _settingsWindow;
+
+    private CapturedScreenshot? _activeOverlayScreenshot;
+    private IReadOnlyList<OcrTextRegion>? _activeOverlayRegions;
+    private string? _activeOverlayOcrText;
+    private bool _overlayWindowRegisteredIgnored;
 
     private HoverSelectionEventArgs? _pendingHoverSelection;
     private HotkeyConfig? _lastAppliedHotkeys;
@@ -145,7 +154,9 @@ public sealed class AppCoordinator : IDisposable
         SingleInstanceGuard singleInstanceGuard,
         TrayIconHost trayIconHost,
         TranslationPopupViewModel popupViewModel,
-        SettingsViewModel settingsViewModel)
+        SettingsViewModel settingsViewModel,
+        IScreenshotOverlayTranslationService? screenshotOverlayTranslationService = null,
+        IScreenshotOverlayHost? screenshotOverlayHost = null)
     {
         _serviceProvider = serviceProvider;
         _settingsStore = settingsStore;
@@ -164,6 +175,9 @@ public sealed class AppCoordinator : IDisposable
         _trayIconHost = trayIconHost;
         _popupViewModel = popupViewModel;
         _settingsViewModel = settingsViewModel;
+        _screenshotOverlayTranslationService = screenshotOverlayTranslationService
+            ?? serviceProvider.GetService<IScreenshotOverlayTranslationService>();
+        _screenshotOverlayHost = screenshotOverlayHost;
     }
 
     public nint LastSourceWindowHandle => _lastSourceWindowHandle;
@@ -171,7 +185,7 @@ public sealed class AppCoordinator : IDisposable
     private bool IsHoverMuted =>
         _hoverMutedUntilUtc is { } until && DateTimeOffset.UtcNow < until;
 
-    public async Task InitializeAsync(DispatcherQueue uiDispatcher, string[]? args = null)
+    public async Task InitializeAsync(DispatcherQueue? uiDispatcher, string[]? args = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_initialized)
@@ -197,8 +211,13 @@ public sealed class AppCoordinator : IDisposable
         }
 
         // Pre-warm Desktop Acrylic unified popup hidden for instant (<30ms) display.
-        _popupWindow = _serviceProvider.GetRequiredService<TranslationPopupWindow>();
+        _popupWindow = _serviceProvider.GetService<ITranslationPopupHost>()
+            ?? _serviceProvider.GetRequiredService<TranslationPopupWindow>();
         _popupWindow.PreWarm(settings);
+        _popupWindow.IsCompanionWindowHandle = hwnd =>
+            _screenshotOverlayHost is { WindowHandle: not 0 } host && host.WindowHandle == hwnd;
+        _popupWindow.IsCompanionOverlayInteractiveOrFocused = () =>
+            _screenshotOverlayHost?.IsPointerInsideOrInteracting == true;
         _popupWindow.SettingsRequested += (_, pageTag) => _ = OpenSettingsAsync(pageTag);
         _popupWindow.ScreenshotRequested += (_, _) => _ = TriggerScreenshotTranslationAsync(forceSilentCopyOnly: false);
         _popupWindow.FixedPositionMoved += OnPopupFixedPositionMoved;
@@ -206,7 +225,16 @@ public sealed class AppCoordinator : IDisposable
         _popupWindow.PopupShown += OnPopupShown;
         _popupWindow.PopupHidden += OnPopupHidden;
         _popupViewModel.PinStateChanged += OnPopupPinStateChanged;
+        _popupViewModel.OcrLanguageSelectionChanged += OnOcrLanguageSelectionChanged;
+        _popupViewModel.OcrContextCleared += OnOcrContextCleared;
         _selectionHoverMonitor.RegisterIgnoredWindow(_popupWindow.WindowHandle);
+
+        var overlayHost = ResolveScreenshotOverlayHost();
+        if (overlayHost is not null)
+        {
+            overlayHost.ApplyTheme(settings.Window.Theme);
+            RegisterOverlayIgnoredWindowIfReady(overlayHost);
+        }
 
         // Wire SettingsViewModel privilege restart request.
         _settingsViewModel.RestartAsAdministratorRequested += (_, _) => PostUi(RestartAsAdministrator);
@@ -328,8 +356,11 @@ public sealed class AppCoordinator : IDisposable
             return;
         }
 
-        var hadVisibleOwnOverlay = _popupWindow.IsPopupVisible || (_hoverIconWindow?.IsIconVisible ?? false);
+        var hadVisibleOwnOverlay = _popupWindow.IsPopupVisible ||
+                                   (_hoverIconWindow?.IsIconVisible ?? false) ||
+                                   (_screenshotOverlayHost?.IsOverlayVisible ?? false);
         _hoverIconWindow?.HideIcon();
+        DismissScreenshotOverlay();
         _popupWindow.HidePopup(cancelTranslations: true);
 
         if (hadVisibleOwnOverlay)
@@ -378,25 +409,69 @@ public sealed class AppCoordinator : IDisposable
         _lastSourceWindowHandle = 0;
         _popupViewModel.SetSourceWindowHandle(0);
 
+        var overlayHost = ResolveScreenshotOverlayHost();
+        var enableOverlay = _settingsStore.Current.Ocr.EnableScreenshotOverlay &&
+                            overlayHost is not null &&
+                            _screenshotOverlayTranslationService is not null;
+
+        var overlayScreenshot = screenshot;
+        CancellationTokenSource? overlayCts = null;
+
         var anchor = new ScreenPoint(screenshot.CaptureBounds.Right, screenshot.CaptureBounds.Bottom);
         _popupViewModel.BeginOcrCapture(screenshot);
-        _popupWindow.ShowPopup(anchor, focusSourceInput: false);
+
+        if (enableOverlay)
+        {
+            overlayCts = ResetOverlayCts();
+            _activeOverlayScreenshot = overlayScreenshot;
+            _activeOverlayRegions = null;
+            _activeOverlayOcrText = null;
+            RegisterOverlayIgnoredWindowIfReady(overlayHost!);
+            overlayHost!.ShowLoading(overlayScreenshot, isUpdatingExisting: false);
+            _popupWindow.ShowPopupAvoidingBounds(screenshot.CaptureBounds, focusSourceInput: false);
+        }
+        else
+        {
+            _popupWindow.ShowPopup(anchor, focusSourceInput: false);
+        }
 
         try
         {
-            var ocrResult = await _ocrOrchestrator.RecognizeAsync(screenshot.ToOcrImage());
+            var ocrImage = overlayScreenshot.ToOcrImage();
+            var ocrResult = await _ocrOrchestrator.RecognizeAsync(ocrImage);
             _popupViewModel.ReleaseOcrRawPixels();
             if (ocrResult.IsSuccess && !string.IsNullOrWhiteSpace(ocrResult.Text))
             {
-                await _popupViewModel.TranslateTextAsync(
+                if (enableOverlay)
+                {
+                    _activeOverlayOcrText = ocrResult.Text;
+                }
+
+                var popupTranslateTask = _popupViewModel.TranslateTextAsync(
                     ocrResult.Text,
                     isFromOcr: true,
                     resetLanguageSelection: true,
                     prioritizePolish: false,
                     collapseSourceCard: true);
+
+                if (enableOverlay && overlayCts is not null)
+                {
+                    var overlayTask = RunInitialOverlayPipelineAsync(
+                        overlayHost!,
+                        overlayScreenshot,
+                        ocrImage,
+                        ocrResult,
+                        overlayCts);
+                    await Task.WhenAll(popupTranslateTask, overlayTask);
+                }
+                else
+                {
+                    await popupTranslateTask;
+                }
             }
             else
             {
+                DismissScreenshotOverlay();
                 var error = string.IsNullOrWhiteSpace(ocrResult.ErrorMessage)
                     ? "未在所选截图区域中识别到文字。"
                     : $"OCR 识别失败：{ocrResult.ErrorMessage}";
@@ -405,16 +480,272 @@ public sealed class AppCoordinator : IDisposable
         }
         catch (OperationCanceledException)
         {
-            // Cancelled cleanly.
+            DismissScreenshotOverlay();
         }
         catch (Exception ex)
         {
+            DismissScreenshotOverlay();
             _popupViewModel.ShowStatusError($"OCR 识别异常：{ex.Message}");
         }
         finally
         {
             _popupViewModel.ReleaseOcrRawPixels();
         }
+    }
+
+    private IScreenshotOverlayHost? ResolveScreenshotOverlayHost()
+    {
+        _screenshotOverlayHost ??= _serviceProvider.GetService<IScreenshotOverlayHost>();
+        return _screenshotOverlayHost;
+    }
+
+    private void RegisterOverlayIgnoredWindowIfReady(IScreenshotOverlayHost overlayHost)
+    {
+        if (!_overlayWindowRegisteredIgnored && overlayHost.WindowHandle != 0)
+        {
+            _selectionHoverMonitor.RegisterIgnoredWindow(overlayHost.WindowHandle);
+            _overlayWindowRegisteredIgnored = true;
+        }
+    }
+
+    private CancellationTokenSource ResetOverlayCts()
+    {
+        var previous = _overlayCts;
+        var next = new CancellationTokenSource();
+        _overlayCts = next;
+        try { previous?.Cancel(); previous?.Dispose(); } catch { }
+        return next;
+    }
+
+    private void DismissScreenshotOverlay()
+    {
+        var cts = _overlayCts;
+        _overlayCts = null;
+        try { cts?.Cancel(); cts?.Dispose(); } catch { }
+
+        _activeOverlayScreenshot = null;
+        _activeOverlayRegions = null;
+        _activeOverlayOcrText = null;
+
+        _screenshotOverlayHost?.HideOverlay();
+    }
+
+    private void OnOcrLanguageSelectionChanged(
+        object? sender,
+        (LanguageCode SourceLanguage, LanguageCode TargetLanguage) pair)
+    {
+        EnqueueUi(() => _ = RetranslateOverlayForLanguagePairAsync(pair.SourceLanguage, pair.TargetLanguage));
+    }
+
+    private void OnOcrContextCleared(object? sender, EventArgs e)
+    {
+        EnqueueUi(DismissScreenshotOverlay);
+    }
+
+    private async Task RetranslateOverlayForLanguagePairAsync(
+        LanguageCode sourceLanguage,
+        LanguageCode targetLanguage)
+    {
+        if (_disposed ||
+            !_popupViewModel.HasOcrContext ||
+            _activeOverlayScreenshot is not { } screenshot ||
+            string.IsNullOrWhiteSpace(_activeOverlayOcrText) ||
+            !_settingsStore.Current.Ocr.EnableScreenshotOverlay ||
+            _screenshotOverlayTranslationService is null)
+        {
+            return;
+        }
+
+        var overlayHost = ResolveScreenshotOverlayHost();
+        if (overlayHost is null)
+        {
+            return;
+        }
+
+        var overlayCts = ResetOverlayCts();
+        var token = overlayCts.Token;
+        var cachedOcrText = _activeOverlayOcrText;
+        var cachedRegions = _activeOverlayRegions;
+
+        RegisterOverlayIgnoredWindowIfReady(overlayHost);
+        overlayHost.ShowLoading(screenshot, isUpdatingExisting: true);
+
+        try
+        {
+            if (cachedRegions is null)
+            {
+                var fallbackPrimary = new OcrResult(
+                    IsSuccess: true,
+                    Text: cachedOcrText,
+                    DetectedLanguage: null,
+                    ProviderKind: _settingsStore.Current.Ocr.ActiveProvider,
+                    ErrorMessage: null,
+                    Elapsed: TimeSpan.Zero);
+                cachedRegions = await _ocrOrchestrator.ResolveOverlayRegionsAsync(
+                    screenshot.ToOcrImage(),
+                    fallbackPrimary,
+                    token);
+                token.ThrowIfCancellationRequested();
+
+                if (_disposed || !ReferenceEquals(_overlayCts, overlayCts))
+                {
+                    return;
+                }
+
+                _activeOverlayRegions = cachedRegions;
+            }
+
+            await TranslateAndRenderOverlayAsync(
+                overlayHost,
+                screenshot,
+                cachedRegions,
+                cachedOcrText,
+                sourceLanguage,
+                targetLanguage,
+                overlayCts);
+        }
+        catch (OperationCanceledException)
+        {
+            // Superseded by newer language switch or dismissed cleanly.
+        }
+        catch (Exception ex)
+        {
+            AppDiagnosticsLogger.Warn("ScreenshotOverlay", "Overlay language re-translation failed.", ex);
+            EnqueueUi(() =>
+            {
+                if (!_disposed && ReferenceEquals(_overlayCts, overlayCts))
+                {
+                    overlayHost.HideOverlay();
+                }
+            });
+        }
+    }
+
+    private async Task RunInitialOverlayPipelineAsync(
+        IScreenshotOverlayHost overlayHost,
+        CapturedScreenshot screenshot,
+        OcrImage ocrImage,
+        OcrResult ocrResult,
+        CancellationTokenSource overlayCts)
+    {
+        var token = overlayCts.Token;
+        try
+        {
+            var regions = await _ocrOrchestrator.ResolveOverlayRegionsAsync(ocrImage, ocrResult, token);
+            token.ThrowIfCancellationRequested();
+
+            if (_disposed || !ReferenceEquals(_overlayCts, overlayCts))
+            {
+                return;
+            }
+
+            _activeOverlayRegions = regions;
+            _activeOverlayOcrText = ocrResult.Text;
+
+            var sourceLang = _popupViewModel.SelectedSourceLanguage?.Code ?? LanguageCode.Auto;
+            var targetLang = _popupViewModel.SelectedTargetLanguage?.Code ?? LanguageCode.Auto;
+
+            await TranslateAndRenderOverlayAsync(
+                overlayHost,
+                screenshot,
+                regions,
+                ocrResult.Text,
+                sourceLang,
+                targetLang,
+                overlayCts);
+        }
+        catch (OperationCanceledException)
+        {
+            // Superseded or dismissed cleanly.
+        }
+        catch (Exception ex)
+        {
+            AppDiagnosticsLogger.Warn("ScreenshotOverlay", "Initial screenshot overlay pipeline failed.", ex);
+            EnqueueUi(() =>
+            {
+                if (!_disposed && ReferenceEquals(_overlayCts, overlayCts))
+                {
+                    overlayHost.HideOverlay();
+                }
+            });
+        }
+    }
+
+    private async Task TranslateAndRenderOverlayAsync(
+        IScreenshotOverlayHost overlayHost,
+        CapturedScreenshot screenshot,
+        IReadOnlyList<OcrTextRegion> regions,
+        string? fallbackOcrText,
+        LanguageCode sourceLanguage,
+        LanguageCode targetLanguage,
+        CancellationTokenSource overlayCts)
+    {
+        var token = overlayCts.Token;
+        var pixelWidth = Math.Max(1, screenshot.PixelWidth);
+        var pixelHeight = Math.Max(1, screenshot.PixelHeight);
+        var imagePixelBounds = new ScreenRect(0, 0, pixelWidth, pixelHeight);
+
+        var translationResult = await _screenshotOverlayTranslationService!.TranslateBlocksAsync(
+            regions,
+            fallbackOcrText,
+            imagePixelBounds,
+            sourceLanguage,
+            targetLanguage,
+            token);
+
+        token.ThrowIfCancellationRequested();
+        if (_disposed || !ReferenceEquals(_overlayCts, overlayCts))
+        {
+            return;
+        }
+
+        if (!translationResult.IsSuccess || translationResult.Blocks.Count == 0)
+        {
+            EnqueueUi(() =>
+            {
+                if (!_disposed && ReferenceEquals(_overlayCts, overlayCts))
+                {
+                    overlayHost.HideOverlay();
+                }
+            });
+            return;
+        }
+
+        var blockInputs = translationResult.Blocks
+            .Select(b => new OverlayBlockInput(b.Bounds, b.SourceText, b.TranslatedText))
+            .ToArray();
+
+        ProcessedOverlayBackdrop backdrop;
+        if (screenshot.RawBgraBytes is { Length: > 0 } rawBgra &&
+            rawBgra.Length >= pixelWidth * pixelHeight * 4)
+        {
+            backdrop = await Task.Run(
+                () => ScreenshotOverlayBackdropProcessor.Process(
+                    rawBgra,
+                    pixelWidth,
+                    pixelHeight,
+                    screenshot.DpiScale,
+                    blockInputs),
+                token);
+        }
+        else
+        {
+            backdrop = await ScreenshotOverlayBackdropProcessor.ProcessAsync(
+                screenshot.PngBytes,
+                screenshot.DpiScale,
+                blockInputs,
+                token);
+        }
+
+        token.ThrowIfCancellationRequested();
+        EnqueueUi(() =>
+        {
+            if (!_disposed && ReferenceEquals(_overlayCts, overlayCts) && !token.IsCancellationRequested)
+            {
+                RegisterOverlayIgnoredWindowIfReady(overlayHost);
+                overlayHost.ShowTranslated(screenshot, backdrop);
+            }
+        });
     }
 
     private async Task ExecuteSilentOcrAsync(CapturedScreenshot screenshot)
@@ -1382,8 +1713,14 @@ public sealed class AppCoordinator : IDisposable
                 EnsureHoverIconWindow(settings);
             }
 
+            if (!settings.Ocr.EnableScreenshotOverlay)
+            {
+                DismissScreenshotOverlay();
+            }
+
             _hoverIconWindow?.ApplyTheme(settings.Window.Theme);
             _popupWindow?.ApplySettings(settings);
+            _screenshotOverlayHost?.ApplyTheme(settings.Window.Theme);
             _settingsWindow?.ApplyTheme(settings.Window.Theme);
             _trayIconHost.UpdateState(settings, SafeIsAdmin(), IsHoverMuted, _isClipboardListenerEnabled);
         });
@@ -1478,6 +1815,8 @@ public sealed class AppCoordinator : IDisposable
 
     private void OnPopupHidden(object? sender, EventArgs e)
     {
+        DismissScreenshotOverlay();
+
         if (_disposed || _isExiting || _uiDispatcher is null || _popupViewModel.IsPinned)
         {
             return;
@@ -1509,6 +1848,7 @@ public sealed class AppCoordinator : IDisposable
             return;
         }
 
+        DismissScreenshotOverlay();
         _popupViewModel.ReleaseIdleMemory();
         PerformLightweightMemoryTrim();
     }
@@ -1597,6 +1937,7 @@ public sealed class AppCoordinator : IDisposable
         hwnd != 0 &&
         (hwnd == _popupWindow?.WindowHandle ||
          hwnd == _hoverIconWindow?.WindowHandle ||
+         hwnd == _screenshotOverlayHost?.WindowHandle ||
          hwnd == _settingsWindow?.WindowHandle);
 
     private static bool HotkeysEqual(HotkeyConfig? left, HotkeyConfig right) =>
@@ -1680,6 +2021,15 @@ public sealed class AppCoordinator : IDisposable
         }
 
         _popupViewModel.PinStateChanged -= OnPopupPinStateChanged;
+        _popupViewModel.OcrLanguageSelectionChanged -= OnOcrLanguageSelectionChanged;
+        _popupViewModel.OcrContextCleared -= OnOcrContextCleared;
+
+        DismissScreenshotOverlay();
+        if (_overlayWindowRegisteredIgnored && _screenshotOverlayHost is { WindowHandle: not 0 } registeredOverlay)
+        {
+            try { _selectionHoverMonitor.UnregisterIgnoredWindow(registeredOverlay.WindowHandle); } catch { }
+            _overlayWindowRegisteredIgnored = false;
+        }
 
         if (_hoverIconWindow is not null)
         {
@@ -1709,10 +2059,53 @@ public sealed class AppCoordinator : IDisposable
         try { _trayIconHost.Dispose(); } catch { }
 
         CloseWindowCleanly(_hoverIconWindow);
-        CloseWindowCleanly(_popupWindow);
+        ClosePopupHostCleanly(_popupWindow);
+        CloseOverlayHostCleanly(_screenshotOverlayHost);
         CloseWindowCleanly(_settingsWindow);
 
         _singleInstanceGuard.Dispose();
+    }
+
+    private static void CloseOverlayHostCleanly(IScreenshotOverlayHost? overlayHost)
+    {
+        if (overlayHost is null)
+        {
+            return;
+        }
+
+        try
+        {
+            if (overlayHost is IDisposable disposable)
+            {
+                disposable.Dispose();
+            }
+            else if (overlayHost is Window window)
+            {
+                window.Close();
+            }
+        }
+        catch
+        {
+            // Ignore shutdown window teardown races.
+        }
+    }
+
+    private static void ClosePopupHostCleanly(ITranslationPopupHost? popupHost)
+    {
+        if (popupHost is null)
+        {
+            return;
+        }
+
+        try
+        {
+            popupHost.AllowClose = true;
+            popupHost.Close();
+        }
+        catch
+        {
+            // Ignore shutdown window teardown races.
+        }
     }
 
     private static void CloseWindowCleanly(Window? window)

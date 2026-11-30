@@ -17,7 +17,7 @@ using WinUIEx;
 
 namespace PopTranslate.App.Windows;
 
-public sealed partial class TranslationPopupWindow : WindowEx
+public sealed partial class TranslationPopupWindow : WindowEx, ITranslationPopupHost
 {
     private const double DefaultFluentPopupWidthDips = 460;
     private const double MinPopupHeightDips = 190;
@@ -662,9 +662,6 @@ public sealed partial class TranslationPopupWindow : WindowEx
             avoidBounds.X + avoidBounds.Width / 2,
             avoidBounds.Y + avoidBounds.Height / 2);
         var workArea = windowHelperService.GetMonitorAtPoint(center).WorkArea;
-
-        var safeWidth = Math.Max(0, widthPx);
-        var safeHeight = Math.Max(0, heightPx);
         var safeGap = Math.Max(0, gapPx);
 
         if (workArea.IsEmpty)
@@ -672,49 +669,12 @@ public sealed partial class TranslationPopupWindow : WindowEx
             return new ScreenPoint(avoidBounds.Right + safeGap, avoidBounds.Y);
         }
 
-        var maxX = Math.Max(workArea.X, workArea.Right - safeWidth);
-        var maxY = Math.Max(workArea.Y, workArea.Bottom - safeHeight);
-
-        // 1. Right of avoidBounds
-        var rightX = avoidBounds.Right + safeGap;
-        if (rightX + safeWidth <= workArea.Right)
-        {
-            return new ScreenPoint(
-                Math.Max(workArea.X, rightX),
-                Math.Clamp(avoidBounds.Y, workArea.Y, maxY));
-        }
-
-        // 2. Left of avoidBounds
-        var leftX = avoidBounds.X - safeWidth - safeGap;
-        if (leftX >= workArea.X)
-        {
-            return new ScreenPoint(
-                Math.Min(leftX, maxX),
-                Math.Clamp(avoidBounds.Y, workArea.Y, maxY));
-        }
-
-        // 3. Below avoidBounds
-        var belowY = avoidBounds.Bottom + safeGap;
-        if (belowY + safeHeight <= workArea.Bottom)
-        {
-            return new ScreenPoint(
-                Math.Clamp(avoidBounds.X, workArea.X, maxX),
-                Math.Max(workArea.Y, belowY));
-        }
-
-        // 4. Above avoidBounds
-        var aboveY = avoidBounds.Y - safeHeight - safeGap;
-        if (aboveY >= workArea.Y)
-        {
-            return new ScreenPoint(
-                Math.Clamp(avoidBounds.X, workArea.X, maxX),
-                Math.Min(aboveY, maxY));
-        }
-
-        // 5. Near-fullscreen fallback: dock cleanly at bottom-right of workArea
-        return new ScreenPoint(
-            Math.Max(workArea.X, workArea.Right - safeWidth - safeGap),
-            Math.Max(workArea.Y, workArea.Bottom - safeHeight - safeGap));
+        return PopTranslate.Win32.Windowing.WindowHelperService.PositionAvoidingRect(
+            avoidBounds,
+            widthPx,
+            heightPx,
+            workArea,
+            safeGap);
     }
 
     public static bool IsCompanionForegroundOrInteractive(
