@@ -22,6 +22,8 @@ public sealed class OcrConfig
 
     public bool AutoMergeOcrLineBreaks { get; set; } = true;
 
+    public bool EnableScreenshotOverlay { get; set; } = true;
+
     public string VisionBaseUrl { get; set; } = "https://api.openai.com/v1";
 
     public string VisionModel { get; set; } = "gpt-4o-mini";
@@ -42,6 +44,7 @@ public sealed class OcrConfig
         ActiveProvider = ActiveProvider,
         PreferredWindowsOcrLanguageTag = PreferredWindowsOcrLanguageTag ?? string.Empty,
         AutoMergeOcrLineBreaks = AutoMergeOcrLineBreaks,
+        EnableScreenshotOverlay = EnableScreenshotOverlay,
         VisionBaseUrl = VisionBaseUrl ?? string.Empty,
         VisionModel = VisionModel ?? string.Empty,
         EncryptedVisionApiKey = EncryptedVisionApiKey ?? string.Empty,

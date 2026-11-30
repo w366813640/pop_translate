@@ -111,6 +111,8 @@ public sealed partial class TranslationPopupViewModel : ObservableObject
     public event EventHandler? ContentLayoutChanged;
     public event EventHandler<bool>? PinStateChanged;
     public event EventHandler? HidePopupRequested;
+    public event EventHandler<(LanguageCode SourceLanguage, LanguageCode TargetLanguage)>? OcrLanguageSelectionChanged;
+    public event EventHandler? OcrContextCleared;
 
     public ObservableCollection<LanguageOption> SourceLanguageOptions { get; }
 
@@ -1099,6 +1101,9 @@ public sealed partial class TranslationPopupViewModel : ObservableObject
             return;
         }
 
+        var prevSource = SelectedSourceLanguage?.Code ?? LanguageCode.Auto;
+        var prevTarget = SelectedTargetLanguage?.Code ?? LanguageCode.Auto;
+
         _isSuppressingLanguageReaction = true;
         try
         {
@@ -1115,6 +1120,13 @@ public sealed partial class TranslationPopupViewModel : ObservableObject
         OnPropertyChanged(nameof(SourceLanguageButtonText));
         OnPropertyChanged(nameof(TargetLanguageButtonText));
 
+        var newSource = SelectedSourceLanguage?.Code ?? LanguageCode.Auto;
+        var newTarget = SelectedTargetLanguage?.Code ?? LanguageCode.Auto;
+        if (newSource != prevSource || newTarget != prevTarget)
+        {
+            NotifyOcrLanguageSelectionChangedIfActive();
+        }
+
         if (HasSourceText)
         {
             await RetranslateAsync();
@@ -1127,6 +1139,8 @@ public sealed partial class TranslationPopupViewModel : ObservableObject
         CancelActiveTranslation();
         ClearPendingInputGuard();
         _wasExplicitlyCleared = true;
+        _lastRequestWasFromOcr = false;
+        ClearOcrContext();
         SourceText = string.Empty;
         _displayedSessionKey = null;
         _lastDetectedSource = LanguageCode.Auto;
@@ -1410,7 +1424,14 @@ public sealed partial class TranslationPopupViewModel : ObservableObject
 
     partial void OnSelectedSourceLanguageChanged(LanguageOption value)
     {
-        if (_isSuppressingLanguageReaction || !HasSourceText)
+        if (_isSuppressingLanguageReaction)
+        {
+            return;
+        }
+
+        NotifyOcrLanguageSelectionChangedIfActive();
+
+        if (!HasSourceText)
         {
             return;
         }
@@ -1420,12 +1441,31 @@ public sealed partial class TranslationPopupViewModel : ObservableObject
 
     partial void OnSelectedTargetLanguageChanged(LanguageOption value)
     {
-        if (_isSuppressingLanguageReaction || !HasSourceText)
+        if (_isSuppressingLanguageReaction)
+        {
+            return;
+        }
+
+        NotifyOcrLanguageSelectionChangedIfActive();
+
+        if (!HasSourceText)
         {
             return;
         }
 
         _ = RetranslateCoreAsync(allowBypassIfSameDisplayed: false);
+    }
+
+    private void NotifyOcrLanguageSelectionChangedIfActive()
+    {
+        if (!HasOcrContext || _isSuppressingLanguageReaction)
+        {
+            return;
+        }
+
+        var source = SelectedSourceLanguage?.Code ?? LanguageCode.Auto;
+        var target = SelectedTargetLanguage?.Code ?? LanguageCode.Auto;
+        OcrLanguageSelectionChanged?.Invoke(this, (source, target));
     }
 
     partial void OnMergeLineBreaksChanged(bool value)
@@ -1496,10 +1536,15 @@ public sealed partial class TranslationPopupViewModel : ObservableObject
 
     private void ClearOcrContext()
     {
+        var hadOcrContext = HasOcrContext || _lastOcrScreenshot is not null;
         _lastOcrScreenshot = null;
         HasOcrContext = false;
         IsOcrPreviewExpanded = false;
         OcrPreviewImage = null;
+        if (hadOcrContext)
+        {
+            OcrContextCleared?.Invoke(this, EventArgs.Empty);
+        }
     }
 
     private void SyncOcrPromptModeFromSettings()

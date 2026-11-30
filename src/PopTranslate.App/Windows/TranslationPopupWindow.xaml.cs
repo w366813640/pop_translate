@@ -111,6 +111,12 @@ public sealed partial class TranslationPopupWindow : WindowEx
 
     public bool IsPopupVisible => _isPopupVisible && AppWindow.IsVisible;
 
+    public Func<bool>? IsCompanionOverlayInteractiveOrFocused { get; set; }
+
+    public Func<nint, bool>? IsCompanionWindowHandle { get; set; }
+
+    public IReadOnlyCollection<nint>? CompanionWindowHandles { get; set; }
+
     public void PreWarm(AppSettings settings)
     {
         ApplySettings(settings, applySessionDefaults: true);
@@ -137,17 +143,9 @@ public sealed partial class TranslationPopupWindow : WindowEx
         _heightThrottleTimer.Stop();
         _isManualHeightLocked = false;
 
-        var rawWidth = _behaviorConfig.PopupWidth > 0 ? _behaviorConfig.PopupWidth : DefaultFluentPopupWidthDips;
-        var desiredWidthDips = Math.Clamp(rawWidth, MinPopupWidthDips, MaxPopupWidthDips);
-        var desiredHeightDips = CalculateInitialDesiredHeightDips(desiredWidthDips);
-
-        var anchor = anchorPoint ?? _windowHelperService.GetCursorPosition();
-        var monitor = _windowHelperService.GetMonitorAtPoint(anchor);
-        var scale = monitor.DpiScale > 0 ? monitor.DpiScale : 1.0;
-
-        var widthPx = Math.Max(320, (int)Math.Ceiling(desiredWidthDips * scale));
-        var heightPx = Math.Max(180, (int)Math.Ceiling(desiredHeightDips * scale));
-        var cursorOffsetPx = Math.Max(8, (int)Math.Round(14 * scale));
+        var (widthPx, heightPx, cursorOffsetPx) = MeasureDesiredPopupMetricsPx(
+            anchorPoint ?? _windowHelperService.GetCursorPosition(),
+            out var anchor);
 
         var targetPos = ResolvePopupPosition(
             _windowHelperService,
@@ -158,6 +156,50 @@ public sealed partial class TranslationPopupWindow : WindowEx
             cursorOffsetPx,
             centerOnScreen);
 
+        PresentPopupWindow(targetPos, widthPx, heightPx, focusSourceInput);
+    }
+
+    public void ShowPopupAvoidingBounds(ScreenRect avoidBounds, bool focusSourceInput = false)
+    {
+        _heightThrottleTimer.Stop();
+        _isManualHeightLocked = false;
+
+        var referencePoint = new ScreenPoint(
+            avoidBounds.X + avoidBounds.Width / 2,
+            avoidBounds.Y + avoidBounds.Height / 2);
+        var (widthPx, heightPx, cursorOffsetPx) = MeasureDesiredPopupMetricsPx(referencePoint, out _);
+
+        var targetPos = ResolvePopupPositionAvoidingBounds(
+            _windowHelperService,
+            _behaviorConfig,
+            avoidBounds,
+            widthPx,
+            heightPx,
+            cursorOffsetPx);
+
+        PresentPopupWindow(targetPos, widthPx, heightPx, focusSourceInput);
+    }
+
+    private (int WidthPx, int HeightPx, int CursorOffsetPx) MeasureDesiredPopupMetricsPx(
+        ScreenPoint referencePoint,
+        out ScreenPoint resolvedReferencePoint)
+    {
+        var rawWidth = _behaviorConfig.PopupWidth > 0 ? _behaviorConfig.PopupWidth : DefaultFluentPopupWidthDips;
+        var desiredWidthDips = Math.Clamp(rawWidth, MinPopupWidthDips, MaxPopupWidthDips);
+        var desiredHeightDips = CalculateInitialDesiredHeightDips(desiredWidthDips);
+
+        resolvedReferencePoint = referencePoint;
+        var monitor = _windowHelperService.GetMonitorAtPoint(referencePoint);
+        var scale = monitor.DpiScale > 0 ? monitor.DpiScale : 1.0;
+
+        var widthPx = Math.Max(320, (int)Math.Ceiling(desiredWidthDips * scale));
+        var heightPx = Math.Max(180, (int)Math.Ceiling(desiredHeightDips * scale));
+        var cursorOffsetPx = Math.Max(8, (int)Math.Round(14 * scale));
+        return (widthPx, heightPx, cursorOffsetPx);
+    }
+
+    private void PresentPopupWindow(ScreenPoint targetPos, int widthPx, int heightPx, bool focusSourceInput)
+    {
         _lastShownUtc = DateTimeOffset.UtcNow;
         _lastHeightUpdateUtc = _lastShownUtc;
         _isPopupVisible = true;
@@ -599,6 +641,110 @@ public sealed partial class TranslationPopupWindow : WindowEx
             cursorOffsetPx: cursorOffsetPx);
     }
 
+    public static ScreenPoint ResolvePopupPositionAvoidingBounds(
+        IWindowHelperService windowHelperService,
+        WindowBehaviorConfig behaviorConfig,
+        ScreenRect avoidBounds,
+        int widthPx,
+        int heightPx,
+        int gapPx = 12)
+    {
+        if (behaviorConfig.PositionMode == WindowPositionMode.RememberFixedPosition)
+        {
+            return ClampTopLeftToWorkArea(
+                windowHelperService,
+                new ScreenPoint(behaviorConfig.FixedX, behaviorConfig.FixedY),
+                widthPx,
+                heightPx);
+        }
+
+        var center = new ScreenPoint(
+            avoidBounds.X + avoidBounds.Width / 2,
+            avoidBounds.Y + avoidBounds.Height / 2);
+        var workArea = windowHelperService.GetMonitorAtPoint(center).WorkArea;
+
+        var safeWidth = Math.Max(0, widthPx);
+        var safeHeight = Math.Max(0, heightPx);
+        var safeGap = Math.Max(0, gapPx);
+
+        if (workArea.IsEmpty)
+        {
+            return new ScreenPoint(avoidBounds.Right + safeGap, avoidBounds.Y);
+        }
+
+        var maxX = Math.Max(workArea.X, workArea.Right - safeWidth);
+        var maxY = Math.Max(workArea.Y, workArea.Bottom - safeHeight);
+
+        // 1. Right of avoidBounds
+        var rightX = avoidBounds.Right + safeGap;
+        if (rightX + safeWidth <= workArea.Right)
+        {
+            return new ScreenPoint(
+                Math.Max(workArea.X, rightX),
+                Math.Clamp(avoidBounds.Y, workArea.Y, maxY));
+        }
+
+        // 2. Left of avoidBounds
+        var leftX = avoidBounds.X - safeWidth - safeGap;
+        if (leftX >= workArea.X)
+        {
+            return new ScreenPoint(
+                Math.Min(leftX, maxX),
+                Math.Clamp(avoidBounds.Y, workArea.Y, maxY));
+        }
+
+        // 3. Below avoidBounds
+        var belowY = avoidBounds.Bottom + safeGap;
+        if (belowY + safeHeight <= workArea.Bottom)
+        {
+            return new ScreenPoint(
+                Math.Clamp(avoidBounds.X, workArea.X, maxX),
+                Math.Max(workArea.Y, belowY));
+        }
+
+        // 4. Above avoidBounds
+        var aboveY = avoidBounds.Y - safeHeight - safeGap;
+        if (aboveY >= workArea.Y)
+        {
+            return new ScreenPoint(
+                Math.Clamp(avoidBounds.X, workArea.X, maxX),
+                Math.Min(aboveY, maxY));
+        }
+
+        // 5. Near-fullscreen fallback: dock cleanly at bottom-right of workArea
+        return new ScreenPoint(
+            Math.Max(workArea.X, workArea.Right - safeWidth - safeGap),
+            Math.Max(workArea.Y, workArea.Bottom - safeHeight - safeGap));
+    }
+
+    public static bool IsCompanionForegroundOrInteractive(
+        nint foregroundWindowHandle,
+        nint ownWindowHandle,
+        Func<bool>? isCompanionInteractiveOrFocused,
+        Func<nint, bool>? isCompanionWindowHandle = null,
+        IReadOnlyCollection<nint>? companionWindowHandles = null)
+    {
+        if (foregroundWindowHandle != nint.Zero)
+        {
+            if (foregroundWindowHandle == ownWindowHandle)
+            {
+                return true;
+            }
+
+            if (isCompanionWindowHandle?.Invoke(foregroundWindowHandle) == true)
+            {
+                return true;
+            }
+
+            if (companionWindowHandles is not null && companionWindowHandles.Contains(foregroundWindowHandle))
+            {
+                return true;
+            }
+        }
+
+        return isCompanionInteractiveOrFocused?.Invoke() == true;
+    }
+
     private static ScreenPoint ClampTopLeftToWorkArea(
         IWindowHelperService windowHelperService,
         ScreenPoint desired,
@@ -659,7 +805,13 @@ public sealed partial class TranslationPopupWindow : WindowEx
                     return;
                 }
 
-                if (_windowHelperService.GetForegroundWindowHandle() == _hwnd)
+                var foregroundHwnd = _windowHelperService.GetForegroundWindowHandle();
+                if (IsCompanionForegroundOrInteractive(
+                        foregroundHwnd,
+                        _hwnd,
+                        IsCompanionOverlayInteractiveOrFocused,
+                        IsCompanionWindowHandle,
+                        CompanionWindowHandles))
                 {
                     return;
                 }

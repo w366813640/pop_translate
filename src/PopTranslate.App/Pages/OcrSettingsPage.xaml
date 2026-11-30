@@ -59,6 +59,28 @@
                             OffContent="关闭"
                             IsOn="{x:Bind ViewModel.AutoMergeOcrLineBreaks, Mode=TwoWay}" />
                     </Grid>
+
+                    <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
+
+                    <Grid ColumnSpacing="16">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                            <TextBlock Text="截图翻译时在原位覆盖译文" FontWeight="SemiBold" />
+                            <TextBlock
+                                Text="框选截图翻译后，在屏幕原选区悬浮贴图并直接将原文覆盖为译文，同时在侧边弹出翻译窗口"
+                                Style="{StaticResource CaptionTextBlockStyle}"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                TextWrapping="Wrap" />
+                        </StackPanel>
+                        <ToggleSwitch
+                            Grid.Column="1"
+                            OnContent="开启"
+                            OffContent="关闭"
+                            IsOn="{x:Bind ViewModel.EnableScreenshotOverlay, Mode=TwoWay}" />
+                    </Grid>
                 </StackPanel>
             </Border>
 
