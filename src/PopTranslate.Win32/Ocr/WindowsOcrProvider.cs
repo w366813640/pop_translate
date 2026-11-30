@@ -70,33 +70,50 @@ public sealed class WindowsOcrProvider : IOcrProvider
                     Elapsed: sw.Elapsed);
             }
 
-            using var softwareBitmap = await DecodeToSoftwareBitmapAsync(image, cancellationToken)
+            var (softwareBitmap, originalWidth, originalHeight) = await DecodeToSoftwareBitmapAsync(image, cancellationToken)
                 .ConfigureAwait(false);
-
-            var ocrResult = await engine.RecognizeAsync(softwareBitmap)
-                .AsTask(cancellationToken)
-                .ConfigureAwait(false);
-
-            var lines = new List<string>(ocrResult.Lines.Count);
-            foreach (var line in ocrResult.Lines)
+            using (softwareBitmap)
             {
-                var cleaned = CleanOcrLineText(line.Text);
-                if (!string.IsNullOrWhiteSpace(cleaned))
+                var ocrResult = await engine.RecognizeAsync(softwareBitmap)
+                    .AsTask(cancellationToken)
+                    .ConfigureAwait(false);
+
+                var scaleX = softwareBitmap.PixelWidth > 0 && originalWidth > 0
+                    ? (double)originalWidth / softwareBitmap.PixelWidth
+                    : 1.0;
+                var scaleY = softwareBitmap.PixelHeight > 0 && originalHeight > 0
+                    ? (double)originalHeight / softwareBitmap.PixelHeight
+                    : 1.0;
+
+                var lines = new List<string>(ocrResult.Lines.Count);
+                var regions = new List<OcrTextRegion>(ocrResult.Lines.Count);
+                foreach (var line in ocrResult.Lines)
                 {
+                    var cleaned = CleanOcrLineText(line.Text);
+                    if (string.IsNullOrWhiteSpace(cleaned))
+                    {
+                        continue;
+                    }
+
                     lines.Add(cleaned);
+                    if (TryExtractLineBounds(line, scaleX, scaleY, originalWidth, originalHeight, out var bounds))
+                    {
+                        regions.Add(new OcrTextRegion(cleaned, bounds));
+                    }
                 }
+
+                var text = string.Join('\n', lines);
+                var detectedLanguage = LanguageCode.FromBcp47(engine.RecognizerLanguage.LanguageTag);
+
+                return new CoreOcrResult(
+                    IsSuccess: true,
+                    Text: text,
+                    DetectedLanguage: detectedLanguage,
+                    ProviderKind: Kind,
+                    ErrorMessage: null,
+                    Elapsed: sw.Elapsed,
+                    Regions: regions);
             }
-
-            var text = string.Join('\n', lines);
-            var detectedLanguage = LanguageCode.FromBcp47(engine.RecognizerLanguage.LanguageTag);
-
-            return new CoreOcrResult(
-                IsSuccess: true,
-                Text: text,
-                DetectedLanguage: detectedLanguage,
-                ProviderKind: Kind,
-                ErrorMessage: null,
-                Elapsed: sw.Elapsed);
         }
         catch (OperationCanceledException)
         {
@@ -327,7 +344,90 @@ public sealed class WindowsOcrProvider : IOcrProvider
         return null;
     }
 
-    private static async Task<SoftwareBitmap> DecodeToSoftwareBitmapAsync(
+    private static bool TryExtractLineBounds(
+        OcrLine line,
+        double scaleX,
+        double scaleY,
+        int originalWidth,
+        int originalHeight,
+        out ScreenRect bounds)
+    {
+        bounds = default;
+        if (line.Words is null || line.Words.Count == 0)
+        {
+            return false;
+        }
+
+        var hasWord = false;
+        var minX = double.MaxValue;
+        var minY = double.MaxValue;
+        var maxRight = double.MinValue;
+        var maxBottom = double.MinValue;
+
+        foreach (var word in line.Words)
+        {
+            var rect = word.BoundingRect;
+            if (rect.Width <= 0 || rect.Height <= 0 ||
+                double.IsNaN(rect.X) || double.IsNaN(rect.Y) ||
+                double.IsNaN(rect.Width) || double.IsNaN(rect.Height))
+            {
+                continue;
+            }
+
+            hasWord = true;
+            if (rect.X < minX)
+            {
+                minX = rect.X;
+            }
+
+            if (rect.Y < minY)
+            {
+                minY = rect.Y;
+            }
+
+            var wordRight = rect.X + rect.Width;
+            if (wordRight > maxRight)
+            {
+                maxRight = wordRight;
+            }
+
+            var wordBottom = rect.Y + rect.Height;
+            if (wordBottom > maxBottom)
+            {
+                maxBottom = wordBottom;
+            }
+        }
+
+        if (!hasWord)
+        {
+            return false;
+        }
+
+        var left = (int)Math.Floor(minX * scaleX);
+        var top = (int)Math.Floor(minY * scaleY);
+        var right = (int)Math.Ceiling(maxRight * scaleX);
+        var bottom = (int)Math.Ceiling(maxBottom * scaleY);
+
+        if (originalWidth > 0 && originalHeight > 0)
+        {
+            left = Math.Clamp(left, 0, originalWidth - 1);
+            top = Math.Clamp(top, 0, originalHeight - 1);
+            right = Math.Clamp(right, left + 1, originalWidth);
+            bottom = Math.Clamp(bottom, top + 1, originalHeight);
+        }
+        else
+        {
+            left = Math.Max(0, left);
+            top = Math.Max(0, top);
+            right = Math.Max(left + 1, right);
+            bottom = Math.Max(top + 1, bottom);
+        }
+
+        bounds = new ScreenRect(left, top, right - left, bottom - top);
+        return true;
+    }
+
+    private static async Task<(SoftwareBitmap Bitmap, int OriginalWidth, int OriginalHeight)> DecodeToSoftwareBitmapAsync(
         OcrImage image,
         CancellationToken cancellationToken)
     {
@@ -336,19 +436,18 @@ public sealed class WindowsOcrProvider : IOcrProvider
         // Fast direct BGRA32 path when CapturedScreenshot supplies RawBgraBytes (zero PNG decode overhead).
         if (image.RawBgraBytes is { Length: > 0 } rawBgra &&
             image.PixelWidth > 0 &&
-            image.PixelHeight > 0 &&
-            image.PixelWidth <= maxDim &&
-            image.PixelHeight <= maxDim)
+            image.PixelHeight > 0)
         {
             var expectedRawBytes = checked(image.PixelWidth * image.PixelHeight * 4);
             if (rawBgra.Length >= expectedRawBytes)
             {
-                return SoftwareBitmap.CreateCopyFromBuffer(
-                    rawBgra.AsBuffer(0, expectedRawBytes),
-                    BitmapPixelFormat.Bgra8,
+                var bitmap = CreateBgraSoftwareBitmapFittingMaxDimension(
+                    rawBgra,
+                    expectedRawBytes,
                     image.PixelWidth,
                     image.PixelHeight,
-                    BitmapAlphaMode.Premultiplied);
+                    maxDim);
+                return (bitmap, image.PixelWidth, image.PixelHeight);
             }
         }
 
@@ -365,12 +464,13 @@ public sealed class WindowsOcrProvider : IOcrProvider
                 throw new ArgumentException("Raw BGRA32 buffer is smaller than PixelWidth * PixelHeight * 4.");
             }
 
-            return SoftwareBitmap.CreateCopyFromBuffer(
-                image.ImageBytes.AsBuffer(0, expectedBytes),
-                BitmapPixelFormat.Bgra8,
+            var bitmap = CreateBgraSoftwareBitmapFittingMaxDimension(
+                image.ImageBytes,
+                expectedBytes,
                 image.PixelWidth,
                 image.PixelHeight,
-                BitmapAlphaMode.Premultiplied);
+                maxDim);
+            return (bitmap, image.PixelWidth, image.PixelHeight);
         }
 
         using var stream = new InMemoryRandomAccessStream();
@@ -387,13 +487,16 @@ public sealed class WindowsOcrProvider : IOcrProvider
         var maxDimUint = OcrEngine.MaxImageDimension;
         var srcWidth = decoder.PixelWidth;
         var srcHeight = decoder.PixelHeight;
+        var originalWidth = image.PixelWidth > 0 ? image.PixelWidth : (int)srcWidth;
+        var originalHeight = image.PixelHeight > 0 ? image.PixelHeight : (int)srcHeight;
 
         if (srcWidth <= maxDimUint && srcHeight <= maxDimUint)
         {
-            return await decoder
+            var unscaledBitmap = await decoder
                 .GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied)
                 .AsTask(cancellationToken)
                 .ConfigureAwait(false);
+            return (unscaledBitmap, originalWidth, originalHeight);
         }
 
         var scale = Math.Min((double)maxDimUint / srcWidth, (double)maxDimUint / srcHeight);
@@ -414,12 +517,91 @@ public sealed class WindowsOcrProvider : IOcrProvider
             .ConfigureAwait(false);
 
         var scaledBytes = pixelData.DetachPixelData();
-        return SoftwareBitmap.CreateCopyFromBuffer(
+        var scaledBitmap = SoftwareBitmap.CreateCopyFromBuffer(
             scaledBytes.AsBuffer(),
             BitmapPixelFormat.Bgra8,
             (int)transform.ScaledWidth,
             (int)transform.ScaledHeight,
             BitmapAlphaMode.Premultiplied);
+        return (scaledBitmap, originalWidth, originalHeight);
+    }
+
+    private static SoftwareBitmap CreateBgraSoftwareBitmapFittingMaxDimension(
+        byte[] sourceBgra,
+        int expectedBytes,
+        int srcWidth,
+        int srcHeight,
+        int maxDim)
+    {
+        if (srcWidth <= maxDim && srcHeight <= maxDim)
+        {
+            return SoftwareBitmap.CreateCopyFromBuffer(
+                sourceBgra.AsBuffer(0, expectedBytes),
+                BitmapPixelFormat.Bgra8,
+                srcWidth,
+                srcHeight,
+                BitmapAlphaMode.Premultiplied);
+        }
+
+        var scale = Math.Min((double)maxDim / srcWidth, (double)maxDim / srcHeight);
+        var dstWidth = Math.Max(1, (int)Math.Floor(srcWidth * scale));
+        var dstHeight = Math.Max(1, (int)Math.Floor(srcHeight * scale));
+        var scaled = DownscaleBgra32Bilinear(sourceBgra.AsSpan(0, expectedBytes), srcWidth, srcHeight, dstWidth, dstHeight);
+        return SoftwareBitmap.CreateCopyFromBuffer(
+            scaled.AsBuffer(),
+            BitmapPixelFormat.Bgra8,
+            dstWidth,
+            dstHeight,
+            BitmapAlphaMode.Premultiplied);
+    }
+
+    private static byte[] DownscaleBgra32Bilinear(
+        ReadOnlySpan<byte> src,
+        int srcWidth,
+        int srcHeight,
+        int dstWidth,
+        int dstHeight)
+    {
+        var dst = new byte[checked(dstWidth * dstHeight * 4)];
+        var xRatio = (double)srcWidth / dstWidth;
+        var yRatio = (double)srcHeight / dstHeight;
+
+        for (var dy = 0; dy < dstHeight; dy++)
+        {
+            var syCenter = ((dy + 0.5) * yRatio) - 0.5;
+            var sy0 = Math.Clamp((int)Math.Floor(syCenter), 0, srcHeight - 1);
+            var sy1 = Math.Min(sy0 + 1, srcHeight - 1);
+            var wy = Math.Clamp(syCenter - sy0, 0.0, 1.0);
+            var wy0 = 1.0 - wy;
+
+            var row0Offset = sy0 * srcWidth * 4;
+            var row1Offset = sy1 * srcWidth * 4;
+            var dstRowOffset = dy * dstWidth * 4;
+
+            for (var dx = 0; dx < dstWidth; dx++)
+            {
+                var sxCenter = ((dx + 0.5) * xRatio) - 0.5;
+                var sx0 = Math.Clamp((int)Math.Floor(sxCenter), 0, srcWidth - 1);
+                var sx1 = Math.Min(sx0 + 1, srcWidth - 1);
+                var wx = Math.Clamp(sxCenter - sx0, 0.0, 1.0);
+                var wx0 = 1.0 - wx;
+
+                var p00 = row0Offset + (sx0 * 4);
+                var p10 = row0Offset + (sx1 * 4);
+                var p01 = row1Offset + (sx0 * 4);
+                var p11 = row1Offset + (sx1 * 4);
+                var dstIdx = dstRowOffset + (dx * 4);
+
+                for (var c = 0; c < 4; c++)
+                {
+                    var top = (src[p00 + c] * wx0) + (src[p10 + c] * wx);
+                    var bottom = (src[p01 + c] * wx0) + (src[p11 + c] * wx);
+                    dst[dstIdx + c] = (byte)Math.Clamp((int)Math.Round((top * wy0) + (bottom * wy)), 0, 255);
+                }
+            }
+        }
+
+        return dst;
     }
 
     private static bool IsCjkRecognizerLanguage(string? languageTag)

@@ -50,7 +50,7 @@ public sealed class DiContainerResolutionTests
             .OrderBy(t => t.Name, StringComparer.Ordinal)
             .ToList();
 
-        Assert.Equal(25, contractInterfaces.Count);
+        Assert.Equal(26, contractInterfaces.Count);
 
         foreach (var contractType in contractInterfaces)
         {
@@ -59,7 +59,7 @@ public sealed class DiContainerResolutionTests
             Assert.IsAssignableFrom(contractType, resolved);
         }
 
-        // Assert exact concrete wiring for every Core & Win32 contract (all 25 contracts).
+        // Assert exact concrete wiring for every Core & Win32 contract (all 26 contracts).
         Assert.IsType<DpapiSecretProtector>(provider.GetRequiredService<ISecretProtector>());
         Assert.IsType<JsonSettingsStore>(provider.GetRequiredService<ISettingsStore>());
         Assert.IsType<ProxyHttpClientFactory>(provider.GetRequiredService<IProxyHttpClientFactory>());
@@ -74,6 +74,7 @@ public sealed class DiContainerResolutionTests
         Assert.IsType<PolishOrchestrator>(provider.GetRequiredService<IPolishOrchestrator>());
         Assert.IsType<LocalTextDiffService>(provider.GetRequiredService<ITextDiffService>());
         Assert.IsType<OcrOrchestrator>(provider.GetRequiredService<IOcrOrchestrator>());
+        Assert.IsType<ScreenshotOverlayTranslationService>(provider.GetRequiredService<IScreenshotOverlayTranslationService>());
 
         Assert.IsType<ForegroundAppGuard>(provider.GetRequiredService<IForegroundAppGuard>());
         Assert.IsType<WindowHelperService>(provider.GetRequiredService<IWindowHelperService>());

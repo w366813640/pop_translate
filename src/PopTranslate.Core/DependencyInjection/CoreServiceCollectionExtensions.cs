@@ -43,6 +43,7 @@ public static class CoreServiceCollectionExtensions
 
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IOcrProvider, VisionLlmOcrProvider>());
         services.TryAddSingleton<IOcrOrchestrator, OcrOrchestrator>();
+        services.TryAddSingleton<IScreenshotOverlayTranslationService, ScreenshotOverlayTranslationService>();
 
         return services;
     }

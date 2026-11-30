@@ -14,4 +14,10 @@ public interface IOcrOrchestrator
     Task<ProviderHealthCheckResult> TestActiveProviderAsync(
         OcrConfig config,
         CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<OcrTextRegion>> ResolveOverlayRegionsAsync(
+        OcrImage image,
+        OcrResult primaryResult,
+        CancellationToken cancellationToken = default) =>
+        Task.FromResult<IReadOnlyList<OcrTextRegion>>(primaryResult.Regions ?? []);
 }

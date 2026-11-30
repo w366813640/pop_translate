@@ -113,6 +113,45 @@ public sealed class OcrOrchestrator : IOcrOrchestrator
         return PostProcessOcrResult(result, ocrConfig);
     }
 
+    public async Task<IReadOnlyList<OcrTextRegion>> ResolveOverlayRegionsAsync(
+        OcrImage image,
+        OcrResult primaryResult,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(image);
+        ArgumentNullException.ThrowIfNull(primaryResult);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (primaryResult.Regions is { Count: > 0 })
+        {
+            return primaryResult.Regions;
+        }
+
+        if (!_providers.TryGetValue(OcrProviderKind.WindowsNative, out var windowsProvider))
+        {
+            return Array.Empty<OcrTextRegion>();
+        }
+
+        var ocrConfig = _settingsStore.Current.Ocr ?? new OcrConfig();
+        try
+        {
+            var fallbackResult = await windowsProvider
+                .RecognizeAsync(image, ocrConfig, cancellationToken)
+                .ConfigureAwait(false);
+            return fallbackResult is { IsSuccess: true, Regions.Count: > 0 }
+                ? fallbackResult.Regions
+                : Array.Empty<OcrTextRegion>();
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return Array.Empty<OcrTextRegion>();
+        }
+    }
+
     public async Task<IReadOnlyList<OcrLanguagePackInfo>> GetInstalledWindowsOcrLanguagesAsync(
         CancellationToken cancellationToken = default)
     {
