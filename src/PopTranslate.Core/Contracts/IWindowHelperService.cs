@@ -25,6 +25,17 @@ public interface IWindowHelperService
         int windowHeightPx,
         int cursorOffsetPx = 12);
 
+    ScreenPoint CalculatePopupPositionAvoidingBounds(
+        ScreenRect avoidBounds,
+        int windowWidthPx,
+        int windowHeightPx,
+        int gapPx = 12) =>
+        CalculateClampedWindowPosition(
+            new ScreenPoint(avoidBounds.Right, avoidBounds.Bottom),
+            windowWidthPx,
+            windowHeightPx,
+            gapPx);
+
     ScreenPoint CalculateCenteredWindowPosition(
         ScreenPoint referencePoint,
         int windowWidthPx,
