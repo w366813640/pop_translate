@@ -13,7 +13,6 @@ using PopTranslate.App.Services;
 using PopTranslate.Core.Contracts;
 using PopTranslate.Core.Models;
 using PopTranslate.Win32.Screenshot;
-using Windows.ApplicationModel.DataTransfer;
 using Windows.Graphics;
 using Windows.Graphics.Imaging;
 using Windows.Storage.Streams;
@@ -25,7 +24,8 @@ namespace PopTranslate.App.Windows;
 
 public sealed partial class ScreenshotTranslationOverlayWindow : Window, IScreenshotOverlayHost, IDisposable
 {
-    private const long HoldThresholdMs = 220;
+    public const int DragThresholdPixels = 4;
+
     private const double RenderedBlockLineHeightFactor = 1.32;
 
     private readonly IWindowHelperService _windowHelperService;
@@ -35,8 +35,6 @@ public sealed partial class ScreenshotTranslationOverlayWindow : Window, IScreen
     private CapturedScreenshot? _currentScreenshot;
     private WriteableBitmap? _originalBitmap;
     private WriteableBitmap? _compositedBitmap;
-    private InMemoryRandomAccessStream? _activeClipboardStream;
-    private CancellationTokenSource? _copyFeedbackCts;
     private CancellationTokenSource? _pngDecodeCts;
 
     private bool _isOverlayVisible;
@@ -44,12 +42,6 @@ public sealed partial class ScreenshotTranslationOverlayWindow : Window, IScreen
     private bool _hasTranslatedBackdrop;
     private bool _isPointerInside;
     private bool _isPeekPointerDown;
-    private long _peekPressStartTick;
-    private bool _isCopyingImage;
-    private bool _isDraggingOverlay;
-    private bool _hasDraggedOverlay;
-    private ScreenPoint _dragStartCursorPx;
-    private PointInt32 _dragStartWindowPosPx;
     private SizeInt32 _dragStartWindowSizePx;
     private ScreenRect _currentWindowBoundsPx;
     private DateTimeOffset _lastPointerInteractionUtc = DateTimeOffset.MinValue;
@@ -107,8 +99,7 @@ public sealed partial class ScreenshotTranslationOverlayWindow : Window, IScreen
         !_disposed &&
         (_isPointerInside ||
          _isPeekPointerDown ||
-         _isDraggingOverlay ||
-         _isCopyingImage ||
+         _peekController.IsSurfacePointerDown ||
          (DateTimeOffset.UtcNow - _lastPointerInteractionUtc).TotalMilliseconds < 450);
 
     public static (double WidthDip, double HeightDip) CalculateLogicalSurfaceDipSize(
@@ -173,7 +164,6 @@ public sealed partial class ScreenshotTranslationOverlayWindow : Window, IScreen
         _currentScreenshot = screenshot with { RawBgraBytes = null };
         _isLoading = true;
         _peekController.Reset();
-        CancelCopyFeedback();
 
         ApplyLogicalSurfaceSize(screenshot.PixelWidth, screenshot.PixelHeight, screenshot.DpiScale);
         LoadingStatusTextBlock.Text = ResolveLoadingStatusText(isUpdatingExisting);
@@ -247,14 +237,11 @@ public sealed partial class ScreenshotTranslationOverlayWindow : Window, IScreen
         }
 
         CancelPendingPngDecode();
-        CancelCopyFeedback();
 
         _isLoading = false;
         _hasTranslatedBackdrop = false;
         _isPointerInside = false;
         _isPeekPointerDown = false;
-        _isDraggingOverlay = false;
-        _hasDraggedOverlay = false;
         _peekController.Reset();
 
         LoadingProgressRing.IsActive = false;
@@ -289,10 +276,6 @@ public sealed partial class ScreenshotTranslationOverlayWindow : Window, IScreen
         _disposed = true;
         AllowClose = true;
         CancelPendingPngDecode();
-        CancelCopyFeedback();
-
-        try { _activeClipboardStream?.Dispose(); } catch { }
-        _activeClipboardStream = null;
 
         try { Close(); } catch { }
     }
@@ -411,7 +394,7 @@ public sealed partial class ScreenshotTranslationOverlayWindow : Window, IScreen
 
         if (hasTranslated)
         {
-            var showToolbar = _isPointerInside || _isPeekPointerDown;
+            var showToolbar = _isPointerInside || _isPeekPointerDown || _peekController.IsSurfacePointerDown;
             FloatingToolbarBorder.Visibility = Visibility.Visible;
             FloatingToolbarBorder.Opacity = showToolbar ? 1.0 : 0.0;
             FloatingToolbarBorder.IsHitTestVisible = showToolbar;
@@ -595,7 +578,6 @@ public sealed partial class ScreenshotTranslationOverlayWindow : Window, IScreen
         }
 
         _isPeekPointerDown = true;
-        _peekPressStartTick = Environment.TickCount64;
         PeekOriginalButton.CapturePointer(e.Pointer);
         _peekController.BeginPress();
         UpdateVisualState();
@@ -611,8 +593,7 @@ public sealed partial class ScreenshotTranslationOverlayWindow : Window, IScreen
 
         _isPeekPointerDown = false;
         PeekOriginalButton.ReleasePointerCapture(e.Pointer);
-        var wasHold = Environment.TickCount64 - _peekPressStartTick >= HoldThresholdMs;
-        _peekController.EndPress(wasHold);
+        _peekController.EndPress();
         UpdateVisualState();
     }
 
@@ -625,161 +606,8 @@ public sealed partial class ScreenshotTranslationOverlayWindow : Window, IScreen
         }
 
         _isPeekPointerDown = false;
-        var wasHold = Environment.TickCount64 - _peekPressStartTick >= HoldThresholdMs;
-        _peekController.EndPress(wasHold);
+        _peekController.EndPress();
         UpdateVisualState();
-    }
-
-    private async void CopyTranslatedImageButton_Click(object sender, RoutedEventArgs e)
-    {
-        TouchPointerInteraction();
-        if (_isCopyingImage || _disposed || _compositedBitmap is null)
-        {
-            return;
-        }
-
-        _isCopyingImage = true;
-        var wasPeeking = _peekController.IsPeekingOriginal;
-        try
-        {
-            if (wasPeeking)
-            {
-                BackdropImage.Source = _compositedBitmap;
-                TranslatedBlocksCanvas.Visibility = Visibility.Visible;
-                CompositeCaptureRoot.UpdateLayout();
-            }
-
-            var renderTarget = new RenderTargetBitmap();
-            await renderTarget.RenderAsync(CompositeCaptureRoot);
-            if (_disposed)
-            {
-                return;
-            }
-
-            var pixelBuffer = await renderTarget.GetPixelsAsync();
-            if (_disposed)
-            {
-                return;
-            }
-
-            var pixels = pixelBuffer.ToArray();
-
-            var width = (uint)Math.Max(1, renderTarget.PixelWidth);
-            var height = (uint)Math.Max(1, renderTarget.PixelHeight);
-            var dpiScale = _windowHelperService.GetDpiScaleForWindow(_hwnd);
-            var dpi = 96.0 * (dpiScale > 0 ? dpiScale : 1.0);
-
-            var pngStream = new InMemoryRandomAccessStream();
-            var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, pngStream);
-            if (_disposed)
-            {
-                pngStream.Dispose();
-                return;
-            }
-
-            encoder.SetPixelData(
-                BitmapPixelFormat.Bgra8,
-                BitmapAlphaMode.Premultiplied,
-                width,
-                height,
-                dpi,
-                dpi,
-                pixels);
-            await encoder.FlushAsync();
-            if (_disposed)
-            {
-                pngStream.Dispose();
-                return;
-            }
-
-            pngStream.Seek(0);
-
-            ClipboardLoopGuard.SuppressFor(TimeSpan.FromMilliseconds(1200));
-
-            var dataPackage = new DataPackage();
-            dataPackage.SetBitmap(RandomAccessStreamReference.CreateFromStream(pngStream));
-            Clipboard.SetContent(dataPackage);
-
-            var previousStream = Interlocked.Exchange(ref _activeClipboardStream, pngStream);
-            try { previousStream?.Dispose(); } catch { }
-
-            try
-            {
-                Clipboard.Flush();
-            }
-            catch (Exception flushEx)
-            {
-                AppDiagnosticsLogger.Warn("ScreenshotOverlay", "Transient clipboard flush contention ignored after SetContent.", flushEx);
-            }
-
-            if (!_disposed)
-            {
-                ShowCopySuccessFeedback();
-            }
-        }
-        catch (Exception ex)
-        {
-            AppDiagnosticsLogger.Warn("ScreenshotOverlay", "Failed to copy composited translated overlay image.", ex);
-        }
-        finally
-        {
-            if (wasPeeking && !_disposed)
-            {
-                UpdateVisualState();
-            }
-
-            _isCopyingImage = false;
-            TouchPointerInteraction();
-        }
-    }
-
-    private void ShowCopySuccessFeedback()
-    {
-        CancelCopyFeedback();
-        var cts = new CancellationTokenSource();
-        _copyFeedbackCts = cts;
-
-        CopyImageIcon.Glyph = "\uE73E";
-        CopyImageLabel.Text = "✓";
-        ToolTipService.SetToolTip(CopyTranslatedImageButton, "✓ 已复制译图");
-
-        _ = RestoreCopyButtonAfterDelayAsync(cts);
-    }
-
-    private async Task RestoreCopyButtonAfterDelayAsync(CancellationTokenSource cts)
-    {
-        try
-        {
-            await Task.Delay(1400, cts.Token);
-            DispatcherQueue.TryEnqueue(() =>
-            {
-                if (_disposed || !ReferenceEquals(_copyFeedbackCts, cts) || cts.IsCancellationRequested)
-                {
-                    return;
-                }
-
-                ResetCopyButtonVisual();
-            });
-        }
-        catch (OperationCanceledException)
-        {
-            // Cancelled cleanly.
-        }
-    }
-
-    private void CancelCopyFeedback()
-    {
-        var previous = _copyFeedbackCts;
-        _copyFeedbackCts = null;
-        try { previous?.Cancel(); previous?.Dispose(); } catch { }
-        ResetCopyButtonVisual();
-    }
-
-    private void ResetCopyButtonVisual()
-    {
-        CopyImageIcon.Glyph = "\uE8C8";
-        CopyImageLabel.Text = "复制译图";
-        ToolTipService.SetToolTip(CopyTranslatedImageButton, "复制译图");
     }
 
     private void CancelPendingPngDecode()
@@ -806,7 +634,7 @@ public sealed partial class ScreenshotTranslationOverlayWindow : Window, IScreen
     {
         TouchPointerInteraction();
         _isPointerInside = false;
-        if (!_isDraggingOverlay && !_isPeekPointerDown)
+        if (!_peekController.IsSurfacePointerDown && !_isPeekPointerDown)
         {
             UpdateVisualState();
         }
@@ -826,49 +654,44 @@ public sealed partial class ScreenshotTranslationOverlayWindow : Window, IScreen
             return;
         }
 
-        _isDraggingOverlay = true;
-        _hasDraggedOverlay = false;
-        _dragStartCursorPx = _windowHelperService.GetCursorPosition();
-        _dragStartWindowPosPx = AppWindow.Position;
+        var startCursor = _windowHelperService.GetCursorPosition();
+        var startPos = AppWindow.Position;
         var currentSize = AppWindow.Size;
         _dragStartWindowSizePx = new SizeInt32(
             Math.Max(1, _currentWindowBoundsPx.Width > 0 ? _currentWindowBoundsPx.Width : currentSize.Width),
             Math.Max(1, _currentWindowBoundsPx.Height > 0 ? _currentWindowBoundsPx.Height : currentSize.Height));
+
+        // Capture pointer on RootGrid before UpdateVisualState collapses TranslatedBlocksCanvas.
         RootGrid.CapturePointer(e.Pointer);
+        _peekController.BeginSurfacePress(
+            hasTranslatedBackdrop: !_isLoading && _hasTranslatedBackdrop && _compositedBitmap is not null,
+            cursorPx: startCursor,
+            windowPosPx: new ScreenPoint(startPos.X, startPos.Y));
+        UpdateVisualState();
         e.Handled = true;
     }
 
     private void RootGrid_PointerMoved(object sender, PointerRoutedEventArgs e)
     {
-        if (!_isDraggingOverlay)
+        if (!_peekController.IsSurfacePointerDown)
         {
             return;
         }
 
         TouchPointerInteraction();
         var cursor = _windowHelperService.GetCursorPosition();
-        var dx = cursor.X - _dragStartCursorPx.X;
-        var dy = cursor.Y - _dragStartCursorPx.Y;
-
-        if (!_hasDraggedOverlay && (Math.Abs(dx) >= 3 || Math.Abs(dy) >= 3))
+        if (_peekController.UpdateSurfaceMove(cursor, out var targetPos))
         {
-            _hasDraggedOverlay = true;
-        }
-
-        if (_hasDraggedOverlay)
-        {
-            var newX = _dragStartWindowPosPx.X + dx;
-            var newY = _dragStartWindowPosPx.Y + dy;
             var widthPx = Math.Max(1, _dragStartWindowSizePx.Width);
             var heightPx = Math.Max(1, _dragStartWindowSizePx.Height);
             _windowHelperService.MoveAndResizeWindow(
                 _hwnd,
-                newX,
-                newY,
+                targetPos.X,
+                targetPos.Y,
                 widthPx,
                 heightPx,
                 activate: false);
-            _currentWindowBoundsPx = new ScreenRect(newX, newY, widthPx, heightPx);
+            _currentWindowBoundsPx = new ScreenRect(targetPos.X, targetPos.Y, widthPx, heightPx);
         }
 
         e.Handled = true;
@@ -876,25 +699,30 @@ public sealed partial class ScreenshotTranslationOverlayWindow : Window, IScreen
 
     private void RootGrid_PointerReleased(object sender, PointerRoutedEventArgs e)
     {
-        if (!_isDraggingOverlay)
+        if (!_peekController.IsSurfacePointerDown)
         {
             return;
         }
 
         TouchPointerInteraction();
-        _isDraggingOverlay = false;
-        _hasDraggedOverlay = false;
+        _peekController.EndSurfacePress();
         RootGrid.ReleasePointerCapture(e.Pointer);
         UpdateVisualState();
         e.Handled = true;
     }
 
-    private void RootGrid_PointerCaptureLost(object sender, PointerRoutedEventArgs e)
+    private void RootGrid_PointerCaptureLost(object sender, PointerRoutedEventArgs e) =>
+        EndSurfacePressOnInterruption();
+
+    private void RootGrid_PointerCanceled(object sender, PointerRoutedEventArgs e) =>
+        EndSurfacePressOnInterruption();
+
+    private void EndSurfacePressOnInterruption()
     {
-        if (_isDraggingOverlay)
+        if (_peekController.IsSurfacePointerDown)
         {
-            _isDraggingOverlay = false;
-            _hasDraggedOverlay = false;
+            TouchPointerInteraction();
+            _peekController.EndSurfacePress();
             UpdateVisualState();
         }
     }
@@ -927,33 +755,81 @@ public sealed partial class ScreenshotTranslationOverlayWindow : Window, IScreen
 
     public sealed class PeekOriginalController
     {
-        private bool _isHolding;
-        private bool _isPinnedPeek;
+        private bool _isButtonPressing;
+        private bool _isSurfacePeeking;
+        private ScreenPoint _dragStartCursorPx;
+        private ScreenPoint _dragStartWindowPosPx;
 
-        public bool IsPeekingOriginal => _isHolding || _isPinnedPeek;
+        public bool IsPeekingOriginal => _isButtonPressing || _isSurfacePeeking;
+
+        public bool IsSurfacePointerDown { get; private set; }
+
+        public bool HasDraggedSurface { get; private set; }
 
         public void BeginPress()
         {
-            _isHolding = true;
+            _isButtonPressing = true;
         }
 
-        public void EndPress(bool wasHoldGesture)
+        public void EndPress(bool wasHoldGesture = false)
         {
-            _isHolding = false;
-            if (wasHoldGesture)
+            _ = wasHoldGesture;
+            _isButtonPressing = false;
+        }
+
+        public void BeginSurfacePress(
+            bool hasTranslatedBackdrop,
+            ScreenPoint cursorPx,
+            ScreenPoint windowPosPx)
+        {
+            IsSurfacePointerDown = true;
+            HasDraggedSurface = false;
+            _dragStartCursorPx = cursorPx;
+            _dragStartWindowPosPx = windowPosPx;
+            _isSurfacePeeking = hasTranslatedBackdrop;
+        }
+
+        public bool UpdateSurfaceMove(ScreenPoint cursorPx, out ScreenPoint targetWindowPosPx)
+        {
+            if (!IsSurfacePointerDown)
             {
-                _isPinnedPeek = false;
+                targetWindowPosPx = _dragStartWindowPosPx;
+                return false;
             }
-            else
+
+            var dx = cursorPx.X - _dragStartCursorPx.X;
+            var dy = cursorPx.Y - _dragStartCursorPx.Y;
+            if (!HasDraggedSurface &&
+                (Math.Abs(dx) >= DragThresholdPixels || Math.Abs(dy) >= DragThresholdPixels))
             {
-                _isPinnedPeek = !_isPinnedPeek;
+                HasDraggedSurface = true;
             }
+
+            if (HasDraggedSurface)
+            {
+                targetWindowPosPx = new ScreenPoint(
+                    _dragStartWindowPosPx.X + dx,
+                    _dragStartWindowPosPx.Y + dy);
+                return true;
+            }
+
+            targetWindowPosPx = _dragStartWindowPosPx;
+            return false;
+        }
+
+        public void EndSurfacePress()
+        {
+            IsSurfacePointerDown = false;
+            HasDraggedSurface = false;
+            _isSurfacePeeking = false;
         }
 
         public void Reset()
         {
-            _isHolding = false;
-            _isPinnedPeek = false;
+            _isButtonPressing = false;
+            _isSurfacePeeking = false;
+            IsSurfacePointerDown = false;
+            HasDraggedSurface = false;
         }
     }
 }

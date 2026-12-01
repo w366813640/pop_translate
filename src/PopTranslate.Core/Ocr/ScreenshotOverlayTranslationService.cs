@@ -145,6 +145,245 @@ public sealed partial class ScreenshotOverlayTranslationService : IScreenshotOve
             TargetLanguage: batchResult.TargetLanguage);
     }
 
+    public OverlayTranslationResult MapTranslatedTextToBlocks(
+        IReadOnlyList<OcrTextRegion> rawRegions,
+        string? fallbackFullText,
+        ScreenRect imagePixelBounds,
+        string translatedText,
+        string? providerDisplayName,
+        LanguageCode? detectedSourceLanguage,
+        LanguageCode targetLanguage) =>
+        MapTranslatedTextToBlocksCore(
+            rawRegions,
+            fallbackFullText,
+            imagePixelBounds,
+            translatedText,
+            providerDisplayName,
+            detectedSourceLanguage,
+            targetLanguage);
+
+    internal static OverlayTranslationResult MapTranslatedTextToBlocksCore(
+        IReadOnlyList<OcrTextRegion> rawRegions,
+        string? fallbackFullText,
+        ScreenRect imagePixelBounds,
+        string translatedText,
+        string? providerDisplayName,
+        LanguageCode? detectedSourceLanguage,
+        LanguageCode targetLanguage)
+    {
+        var groupedBlocks = OcrBlockGrouper.GroupRegions(rawRegions ?? Array.Empty<OcrTextRegion>());
+        if (groupedBlocks.Count == 0)
+        {
+            if (string.IsNullOrWhiteSpace(fallbackFullText))
+            {
+                return new OverlayTranslationResult(
+                    IsSuccess: false,
+                    Blocks: Array.Empty<TranslatedOverlayBlock>(),
+                    ProviderDisplayName: providerDisplayName,
+                    DetectedSourceLanguage: detectedSourceLanguage,
+                    TargetLanguage: targetLanguage,
+                    ErrorMessage: "未在截图区域中识别到可翻译的文本块。");
+            }
+
+            groupedBlocks =
+            [
+                new OcrTextRegion(
+                    fallbackFullText.Trim(),
+                    CreateInsetFallbackBounds(imagePixelBounds)),
+            ];
+        }
+
+        if (string.IsNullOrWhiteSpace(translatedText))
+        {
+            return new OverlayTranslationResult(
+                IsSuccess: false,
+                Blocks: Array.Empty<TranslatedOverlayBlock>(),
+                ProviderDisplayName: providerDisplayName,
+                DetectedSourceLanguage: detectedSourceLanguage,
+                TargetLanguage: targetLanguage,
+                ErrorMessage: "翻译服务未返回有效译文。");
+        }
+
+        if (groupedBlocks.Count == 1)
+        {
+            var single = groupedBlocks[0];
+            var mappedSingleText = WordLookupClassifier.IsDictionaryLookupCandidate(single.Text)
+                ? ExtractConciseDictionaryGlossOrTrim(translatedText)
+                : translatedText.Trim();
+
+            return new OverlayTranslationResult(
+                IsSuccess: true,
+                Blocks:
+                [
+                    new TranslatedOverlayBlock(
+                        SourceText: single.Text,
+                        TranslatedText: mappedSingleText,
+                        Bounds: single.Bounds),
+                ],
+                ProviderDisplayName: providerDisplayName,
+                DetectedSourceLanguage: detectedSourceLanguage,
+                TargetLanguage: targetLanguage);
+        }
+
+        var unpackedTexts = UnpackBatchBlocks(translatedText, groupedBlocks);
+        var mappedBlocks = new List<TranslatedOverlayBlock>(groupedBlocks.Count);
+        for (var i = 0; i < groupedBlocks.Count; i++)
+        {
+            mappedBlocks.Add(new TranslatedOverlayBlock(
+                SourceText: groupedBlocks[i].Text,
+                TranslatedText: unpackedTexts[i],
+                Bounds: groupedBlocks[i].Bounds));
+        }
+
+        return new OverlayTranslationResult(
+            IsSuccess: true,
+            Blocks: mappedBlocks,
+            ProviderDisplayName: providerDisplayName,
+            DetectedSourceLanguage: detectedSourceLanguage,
+            TargetLanguage: targetLanguage);
+    }
+
+    internal static string ExtractConciseDictionaryGlossOrTrim(string translatedText)
+    {
+        var trimmed = translatedText.Trim();
+        if (!trimmed.Contains('\n', StringComparison.Ordinal) &&
+            !trimmed.Contains('\r', StringComparison.Ordinal))
+        {
+            return trimmed;
+        }
+
+        var normalized = trimmed
+            .Replace("\r\n", "\n", StringComparison.Ordinal)
+            .Replace('\r', '\n');
+        var rawLines = normalized
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(static l => !string.IsNullOrWhiteSpace(l))
+            .ToList();
+
+        if (rawLines.Count <= 1 || !IsLikelyDictionaryEntry(normalized, rawLines))
+        {
+            return trimmed;
+        }
+
+        // 1. Prefer explicit POS & Meanings / 释义 section.
+        for (var i = 0; i < rawLines.Count; i++)
+        {
+            var headerMatch = DictionaryMeaningsHeaderRegex().Match(rawLines[i]);
+            if (!headerMatch.Success)
+            {
+                continue;
+            }
+
+            var inlineBody = headerMatch.Groups[1].Value.Trim();
+            if (!string.IsNullOrWhiteSpace(inlineBody))
+            {
+                var cleanedInline = CleanDictionaryGlossLine(inlineBody);
+                if (!string.IsNullOrWhiteSpace(cleanedInline))
+                {
+                    return cleanedInline;
+                }
+            }
+
+            for (var j = i + 1; j < rawLines.Count; j++)
+            {
+                if (DictionaryOtherSectionHeaderRegex().IsMatch(rawLines[j]))
+                {
+                    break;
+                }
+
+                var cleanedNext = CleanDictionaryGlossLine(rawLines[j]);
+                if (!string.IsNullOrWhiteSpace(cleanedNext))
+                {
+                    return cleanedNext;
+                }
+            }
+        }
+
+        // 2. Fallback: find first POS-prefixed line (e.g., "n. 设置；环境").
+        foreach (var line in rawLines)
+        {
+            if (DictionaryOtherSectionHeaderRegex().IsMatch(line) || IsPurePhoneticsLine(line))
+            {
+                continue;
+            }
+
+            var strippedBullet = StripLeadingBulletAndMarkdown(line);
+            if (LeadingPosTagRegex().IsMatch(strippedBullet))
+            {
+                var cleanedPosLine = CleanDictionaryGlossLine(line);
+                if (!string.IsNullOrWhiteSpace(cleanedPosLine))
+                {
+                    return cleanedPosLine;
+                }
+            }
+        }
+
+        // 3. Final fallback: first non-header, non-phonetics line.
+        foreach (var line in rawLines)
+        {
+            if (DictionaryOtherSectionHeaderRegex().IsMatch(line) || IsPurePhoneticsLine(line))
+            {
+                continue;
+            }
+
+            var cleaned = CleanDictionaryGlossLine(line);
+            if (!string.IsNullOrWhiteSpace(cleaned))
+            {
+                return cleaned;
+            }
+        }
+
+        return CleanDictionaryGlossLine(rawLines[0]);
+    }
+
+    private static bool IsLikelyDictionaryEntry(string normalizedText, List<string> lines)
+    {
+        if (DictionaryKeywordIndicatorRegex().IsMatch(normalizedText))
+        {
+            return true;
+        }
+
+        foreach (var line in lines)
+        {
+            if (IsPurePhoneticsLine(line))
+            {
+                return true;
+            }
+
+            var stripped = StripLeadingBulletAndMarkdown(line);
+            if (LeadingPosTagRegex().IsMatch(stripped))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsPurePhoneticsLine(string line) =>
+        IpaSlashRegex().IsMatch(line) &&
+        (line.Contains("UK", StringComparison.OrdinalIgnoreCase) ||
+         line.Contains("US", StringComparison.OrdinalIgnoreCase) ||
+         line.TrimEnd().EndsWith('/'));
+
+    private static string StripLeadingBulletAndMarkdown(string line)
+    {
+        var stripped = LeadingListMarkerRegex().Replace(line.Trim(), string.Empty);
+        return MarkdownInlineDecoratorsRegex().Replace(stripped, string.Empty).Trim();
+    }
+
+    private static string CleanDictionaryGlossLine(string rawLine)
+    {
+        var withoutBullet = StripLeadingBulletAndMarkdown(rawLine);
+        if (string.IsNullOrWhiteSpace(withoutBullet))
+        {
+            return string.Empty;
+        }
+
+        var withoutPos = LeadingPosTagRegex().Replace(withoutBullet, string.Empty).Trim();
+        return string.IsNullOrWhiteSpace(withoutPos) ? withoutBullet : withoutPos;
+    }
+
     internal static ScreenRect CreateInsetFallbackBounds(ScreenRect imagePixelBounds)
     {
         var safeWidth = Math.Max(1, imagePixelBounds.Width);
@@ -396,4 +635,33 @@ public sealed partial class ScreenshotOverlayTranslationService : IScreenshotOve
 
     [GeneratedRegex(@"\n\s*\n+", RegexOptions.CultureInvariant)]
     private static partial Regex BlankLineSplitRegex();
+
+    [GeneratedRegex(
+        @"(?:Phonetics|POS\s*(?:&|and)\s*Meanings?|Inflections|Examples|音标|词性|释义|词义|变形|例句)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex DictionaryKeywordIndicatorRegex();
+
+    [GeneratedRegex(
+        @"^(?:\d+[\.\)]\s*)?(?:[-*•]\s*)?[\*_`~]{0,3}(?:POS\s*(?:&|and)\s*Meanings?|Meanings?|Definitions?|词性(?:与|及)?释义|释义|词义)[\*_`~]{0,3}\s*[:：]\s*(.*)$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex DictionaryMeaningsHeaderRegex();
+
+    [GeneratedRegex(
+        @"^(?:(?:\d+[\.\)]\s*)?(?:[-*•]\s*)?[\*_`~]{0,3}(?:Phonetics?|Pronunciation|Inflections?|Word\s*Forms?|Examples?|音标|读音|发音|词形变化|变形|例句)[\*_`~]{0,3}\s*[:：]?|\d+[\.\)]\s+\*\*)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex DictionaryOtherSectionHeaderRegex();
+
+    [GeneratedRegex(@"^(?:\d+[\.\)]\s+|[-*•▪]\s+)+", RegexOptions.CultureInvariant)]
+    private static partial Regex LeadingListMarkerRegex();
+
+    [GeneratedRegex(@"(\*\*|__|`|~~)", RegexOptions.CultureInvariant)]
+    private static partial Regex MarkdownInlineDecoratorsRegex();
+
+    [GeneratedRegex(
+        @"^(?:(?:n|v|vt|vi|v\.t|v\.i|adj|adv|prep|conj|pron|interj|int|art|num|det|aux|phr|idiom|pl)\.(?:\s*(?:/|&|,)\s*(?:n|v|vt|vi|adj|adv|prep|conj|pron|phr|idiom)\.)*|(?:idiom|noun|verb|adjective|adverb)(?=\s|[:：]))\s*[:：]?\s*",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex LeadingPosTagRegex();
+
+    [GeneratedRegex(@"/[^/\r\n]{1,40}/", RegexOptions.CultureInvariant)]
+    private static partial Regex IpaSlashRegex();
 }

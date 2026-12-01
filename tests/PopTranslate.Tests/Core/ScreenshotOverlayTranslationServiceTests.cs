@@ -35,6 +35,143 @@ public sealed class ScreenshotOverlayTranslationServiceTests
     }
 
     [Fact]
+    public void MapTranslatedTextToBlocks_PureCpuMapping_HandlesMultiBlockFallbackAndConciseDictionaryGlossWithZeroNetworkCalls()
+    {
+        var strictZeroCallOrchestrator = new RecordingTranslationOrchestrator(
+            _ => throw new InvalidOperationException("MapTranslatedTextToBlocks must NEVER invoke ITranslationOrchestrator!"));
+        IScreenshotOverlayTranslationService service = new ScreenshotOverlayTranslationService(strictZeroCallOrchestrator);
+
+        // 1. Multi-block paragraph output maps 1-to-1 onto grouped OCR blocks with zero orchestrator calls
+        var rawRegions = new[]
+        {
+            new OcrTextRegion("Screenshot overlay translation displays", new ScreenRect(20, 20, 320, 22)),
+            new OcrTextRegion("translated text directly in place.", new ScreenRect(20, 48, 280, 22)),
+            new OcrTextRegion("Confirm Action", new ScreenRect(20, 110, 150, 24)),
+        };
+
+        var multiResult = service.MapTranslatedTextToBlocks(
+            rawRegions,
+            fallbackFullText: null,
+            imagePixelBounds: new ScreenRect(0, 0, 400, 160),
+            translatedText: "截图贴图翻译会在原位置直接显示译文。\n\n确认操作",
+            providerDisplayName: "Test OpenAI",
+            detectedSourceLanguage: LanguageCode.English,
+            targetLanguage: LanguageCode.ChineseSimplified);
+
+        Assert.True(multiResult.IsSuccess);
+        Assert.Equal(0, strictZeroCallOrchestrator.CallCount);
+        Assert.Equal("Test OpenAI", multiResult.ProviderDisplayName);
+        Assert.Equal(LanguageCode.English, multiResult.DetectedSourceLanguage);
+        Assert.Equal(LanguageCode.ChineseSimplified, multiResult.TargetLanguage);
+        Assert.Equal(2, multiResult.Blocks.Count);
+        Assert.Equal("截图贴图翻译会在原位置直接显示译文。", multiResult.Blocks[0].TranslatedText);
+        Assert.Equal(new ScreenRect(20, 20, 320, 50), multiResult.Blocks[0].Bounds);
+        Assert.Equal("确认操作", multiResult.Blocks[1].TranslatedText);
+        Assert.Equal(new ScreenRect(20, 110, 150, 24), multiResult.Blocks[1].Bounds);
+
+        // 2. Empty rawRegions + Vision fallback text maps onto 6px-inset fallback block
+        var fallbackResult = service.MapTranslatedTextToBlocks(
+            rawRegions: [],
+            fallbackFullText: "  Vision OCR paragraph  ",
+            imagePixelBounds: new ScreenRect(10, 20, 300, 120),
+            translatedText: "  视觉模型识别段落译文  ",
+            providerDisplayName: "Vision Translator",
+            detectedSourceLanguage: LanguageCode.English,
+            targetLanguage: LanguageCode.ChineseSimplified);
+
+        Assert.True(fallbackResult.IsSuccess);
+        var fallbackBlock = Assert.Single(fallbackResult.Blocks);
+        Assert.Equal("Vision OCR paragraph", fallbackBlock.SourceText);
+        Assert.Equal("视觉模型识别段落译文", fallbackBlock.TranslatedText);
+        Assert.Equal(new ScreenRect(16, 26, 288, 108), fallbackBlock.Bounds);
+
+        // 3. Single-word lookup candidate with multi-line dictionary entry extracts concise primary gloss for compact overlay box
+        const string dictionaryMarkdown = """
+            1. **Phonetics**: UK /ˈset.ɪŋz/ | US /ˈset̬.ɪŋz/
+            2. **POS & Meanings**: n. 设置；偏好设置；配置
+            3. **Inflections**: plural of setting
+            4. **Examples**:
+            - Check your system settings. 检查你的系统设置。
+            - Open privacy settings. 打开隐私设置。
+            """;
+
+        var dictResult = service.MapTranslatedTextToBlocks(
+            rawRegions: [new OcrTextRegion("Settings", new ScreenRect(12, 14, 84, 24))],
+            fallbackFullText: "Settings",
+            imagePixelBounds: new ScreenRect(0, 0, 120, 52),
+            translatedText: dictionaryMarkdown,
+            providerDisplayName: "OpenAI Dict",
+            detectedSourceLanguage: LanguageCode.English,
+            targetLanguage: LanguageCode.ChineseSimplified);
+
+        Assert.True(dictResult.IsSuccess);
+        var dictBlock = Assert.Single(dictResult.Blocks);
+        Assert.Equal("设置；偏好设置；配置", dictBlock.TranslatedText);
+        Assert.DoesNotContain("Phonetics", dictBlock.TranslatedText, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Examples", dictBlock.TranslatedText, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("\n", dictBlock.TranslatedText, StringComparison.Ordinal);
+
+        // Multi-line bulleted POS & Meanings layout also extracts concise gloss cleanly
+        const string bulletedDictionaryMarkdown = """
+            **Phonetics**: UK /kənˈfɜːm/ | US /kənˈfɝːm/
+            **POS & Meanings**:
+            - v. 确认；证实
+            - v. 批准
+            **Examples**:
+            - Please confirm your email. 请确认你的邮箱。
+            """;
+
+        var bulletedDictResult = service.MapTranslatedTextToBlocks(
+            rawRegions: [new OcrTextRegion("Confirm", new ScreenRect(12, 14, 84, 24))],
+            fallbackFullText: "Confirm",
+            imagePixelBounds: new ScreenRect(0, 0, 120, 52),
+            translatedText: bulletedDictionaryMarkdown,
+            providerDisplayName: "OpenAI Dict",
+            detectedSourceLanguage: LanguageCode.English,
+            targetLanguage: LanguageCode.ChineseSimplified);
+
+        Assert.True(bulletedDictResult.IsSuccess);
+        Assert.Equal("确认；证实", Assert.Single(bulletedDictResult.Blocks).TranslatedText);
+
+        // Non-dictionary multi-line prose block (not a word lookup candidate) keeps full trimmed translation
+        var proseMultilineResult = service.MapTranslatedTextToBlocks(
+            rawRegions: [new OcrTextRegion("Please review all configuration options before continuing.", new ScreenRect(10, 10, 360, 40))],
+            fallbackFullText: null,
+            imagePixelBounds: new ScreenRect(0, 0, 380, 60),
+            translatedText: "继续操作前，\n请仔细检查所有配置选项。",
+            providerDisplayName: "Test OpenAI",
+            detectedSourceLanguage: LanguageCode.English,
+            targetLanguage: LanguageCode.ChineseSimplified);
+
+        Assert.True(proseMultilineResult.IsSuccess);
+        Assert.Equal("继续操作前，\n请仔细检查所有配置选项。", Assert.Single(proseMultilineResult.Blocks).TranslatedText);
+
+        // 4. Empty translatedText or empty regions+fallback returns clean failure
+        var emptyTranslation = service.MapTranslatedTextToBlocks(
+            rawRegions: [new OcrTextRegion("Settings", new ScreenRect(10, 10, 80, 24))],
+            fallbackFullText: "Settings",
+            imagePixelBounds: new ScreenRect(0, 0, 100, 44),
+            translatedText: "   ",
+            providerDisplayName: "Test OpenAI",
+            detectedSourceLanguage: LanguageCode.English,
+            targetLanguage: LanguageCode.ChineseSimplified);
+        Assert.False(emptyTranslation.IsSuccess);
+        Assert.Empty(emptyTranslation.Blocks);
+
+        var emptySource = service.MapTranslatedTextToBlocks(
+            rawRegions: [],
+            fallbackFullText: "   ",
+            imagePixelBounds: new ScreenRect(0, 0, 100, 44),
+            translatedText: "设置",
+            providerDisplayName: "Test OpenAI",
+            detectedSourceLanguage: LanguageCode.English,
+            targetLanguage: LanguageCode.ChineseSimplified);
+        Assert.False(emptySource.IsSuccess);
+        Assert.Empty(emptySource.Blocks);
+        Assert.Equal(0, strictZeroCallOrchestrator.CallCount);
+    }
+
+    [Fact]
     public async Task TranslateBlocksAsync_EmptyRegionsWithVisionFallbackText_CreatesInsetSingleBlockAndClampsTinyBounds()
     {
         var fakeOrchestrator = new RecordingTranslationOrchestrator(req => $"译：{req.Text}");

@@ -5,6 +5,7 @@ using PopTranslate.App.Services;
 using PopTranslate.Core.Contracts;
 using PopTranslate.Core.Language;
 using PopTranslate.Core.Models;
+using PopTranslate.Core.Ocr;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Microsoft.UI.Dispatching;
@@ -13,6 +14,12 @@ using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.Storage.Streams;
 
 namespace PopTranslate.App.ViewModels;
+
+public sealed record OcrPrimaryTranslationCompletedEventArgs(
+    string TranslatedText,
+    string? ProviderDisplayName,
+    LanguageCode? DetectedSourceLanguage,
+    LanguageCode TargetLanguage);
 
 public sealed partial class TranslationPopupViewModel : ObservableObject
 {
@@ -61,6 +68,9 @@ public sealed partial class TranslationPopupViewModel : ObservableObject
     private string? _pendingGuardText;
     private bool _pendingGuardIsFromOcr;
     private bool _pendingGuardPrioritizePolish;
+    private readonly List<string> _ocrTrackedTranslateCardIds = [];
+    private bool _ocrPrimaryEmittedForCurrentRun;
+    private bool _ocrPrimaryFailedForCurrentRun;
     private nint _sourceWindowHandle;
 
     public TranslationPopupViewModel(
@@ -113,6 +123,9 @@ public sealed partial class TranslationPopupViewModel : ObservableObject
     public event EventHandler? HidePopupRequested;
     public event EventHandler<(LanguageCode SourceLanguage, LanguageCode TargetLanguage)>? OcrLanguageSelectionChanged;
     public event EventHandler? OcrContextCleared;
+    public event EventHandler<OcrPrimaryTranslationCompletedEventArgs>? OcrPrimaryTranslationCompleted;
+    public event EventHandler? OcrPrimaryTranslationFailed;
+    internal event EventHandler<OcrResult>? OcrRecognitionRefreshed;
 
     public ObservableCollection<LanguageOption> SourceLanguageOptions { get; }
 
@@ -555,6 +568,7 @@ public sealed partial class TranslationPopupViewModel : ObservableObject
     {
         CancelActiveTranslation();
         ClearPendingInputGuard();
+        ResetOcrPrimaryRunTracking();
         _wasExplicitlyCleared = false;
         _lastRequestWasFromOcr = true;
         _prioritizePolishInCurrentSession = false;
@@ -669,6 +683,7 @@ public sealed partial class TranslationPopupViewModel : ObservableObject
             OnPropertyChanged(nameof(SourceLanguageButtonText));
             NotifyEmptyAndHistoryHintsChanged();
             NotifyLayoutChanged();
+            EmitOcrPrimaryFailedIfActiveForNewRun();
             return Task.CompletedTask;
         }
 
@@ -760,6 +775,7 @@ public sealed partial class TranslationPopupViewModel : ObservableObject
         {
             NotifyEmptyAndHistoryHintsChanged();
             NotifyLayoutChanged();
+            EmitOcrPrimaryFailedIfActiveForNewRun();
             return;
         }
 
@@ -773,6 +789,7 @@ public sealed partial class TranslationPopupViewModel : ObservableObject
         var text = _pendingGuardText ?? SourceText?.Trim();
         var reason = PendingGuardReason;
         ClearPendingInputGuard();
+        EmitOcrPrimaryFailedIfActiveForNewRun();
 
         if (string.IsNullOrWhiteSpace(text))
         {
@@ -948,6 +965,7 @@ public sealed partial class TranslationPopupViewModel : ObservableObject
             OnPropertyChanged(nameof(SourceLanguageButtonText));
             NotifyEmptyAndHistoryHintsChanged();
             NotifyLayoutChanged();
+            EmitOcrPrimaryFailedIfActiveForNewRun();
             return;
         }
 
@@ -1061,8 +1079,21 @@ public sealed partial class TranslationPopupViewModel : ObservableObject
 
             if (ocrResult.IsSuccess && !string.IsNullOrWhiteSpace(ocrResult.Text))
             {
+                OcrRecognitionRefreshed?.Invoke(this, ocrResult);
+                var rerunSourceText = ocrResult.Text;
+                if (ocrResult.ProviderKind == OcrProviderKind.WindowsNative &&
+                    SelectedOcrPromptMode.Mode == OcrPromptMode.PlainText &&
+                    ocrResult.Regions is { Count: > 0 })
+                {
+                    var groupedBlocks = OcrBlockGrouper.GroupRegions(ocrResult.Regions);
+                    if (groupedBlocks.Count > 1)
+                    {
+                        rerunSourceText = string.Join("\n\n", groupedBlocks.Select(static b => b.Text));
+                    }
+                }
+
                 await TranslateTextAsync(
-                    ocrResult.Text,
+                    rerunSourceText,
                     isFromOcr: true,
                     resetLanguageSelection: false,
                     prioritizePolish: _prioritizePolishInCurrentSession,
@@ -1074,6 +1105,7 @@ public sealed partial class TranslationPopupViewModel : ObservableObject
                     ? "未在所选截图区域中识别到文字。"
                     : $"OCR 识别失败：{ocrResult.ErrorMessage}";
                 ShowStatusError(error);
+                EmitOcrPrimaryFailedIfActiveForNewRun();
             }
         }
         catch (OperationCanceledException)
@@ -1083,6 +1115,7 @@ public sealed partial class TranslationPopupViewModel : ObservableObject
         catch (Exception ex)
         {
             ShowStatusError($"OCR 识别异常：{ex.Message}");
+            EmitOcrPrimaryFailedIfActiveForNewRun();
         }
     }
 
@@ -1541,10 +1574,111 @@ public sealed partial class TranslationPopupViewModel : ObservableObject
         HasOcrContext = false;
         IsOcrPreviewExpanded = false;
         OcrPreviewImage = null;
+        ResetOcrPrimaryRunTracking();
         if (hadOcrContext)
         {
             OcrContextCleared?.Invoke(this, EventArgs.Empty);
         }
+    }
+
+    private void ResetOcrPrimaryRunTracking()
+    {
+        _ocrTrackedTranslateCardIds.Clear();
+        _ocrPrimaryEmittedForCurrentRun = false;
+        _ocrPrimaryFailedForCurrentRun = false;
+    }
+
+    private void BeginOcrPrimaryTrackingForCurrentCards()
+    {
+        ResetOcrPrimaryRunTracking();
+        if (!HasOcrContext)
+        {
+            return;
+        }
+
+        foreach (var card in ServiceCards)
+        {
+            if (card.IsTranslateMode && !card.IsDeferredUntilExpanded && !card.IsWaitingOnDemand)
+            {
+                _ocrTrackedTranslateCardIds.Add(card.CardId);
+            }
+        }
+    }
+
+    private void EmitOcrPrimaryFailedIfActiveForNewRun()
+    {
+        if (!HasOcrContext || HasPendingInputGuard)
+        {
+            return;
+        }
+
+        ResetOcrPrimaryRunTracking();
+        _ocrPrimaryFailedForCurrentRun = true;
+        OcrPrimaryTranslationFailed?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void EvaluateOcrPrimaryTranslationProgress()
+    {
+        if (!HasOcrContext || _ocrPrimaryEmittedForCurrentRun || _ocrPrimaryFailedForCurrentRun)
+        {
+            return;
+        }
+
+        if (_ocrTrackedTranslateCardIds.Count == 0)
+        {
+            if (!HasPendingInputGuard)
+            {
+                _ocrPrimaryFailedForCurrentRun = true;
+                OcrPrimaryTranslationFailed?.Invoke(this, EventArgs.Empty);
+            }
+
+            return;
+        }
+
+        foreach (var cardId in _ocrTrackedTranslateCardIds)
+        {
+            var card = FindCardById(cardId);
+            if (card is null)
+            {
+                continue;
+            }
+
+            if (card.State == ProviderStreamState.Completed &&
+                !string.IsNullOrWhiteSpace(card.TranslatedText))
+            {
+                _ocrPrimaryEmittedForCurrentRun = true;
+                EmitOcrPrimaryCompletedForCard(card);
+                return;
+            }
+
+            if (card.IsLoading)
+            {
+                // A higher-priority non-deferred Translate card is still pending/streaming; wait for it.
+                return;
+            }
+        }
+
+        if (!HasPendingInputGuard)
+        {
+            _ocrPrimaryFailedForCurrentRun = true;
+            OcrPrimaryTranslationFailed?.Invoke(this, EventArgs.Empty);
+        }
+    }
+
+    private void EmitOcrPrimaryCompletedForCard(ServiceCardViewModel card)
+    {
+        var detected = card.DetectedSourceLanguage is { IsAuto: false } cardDetected
+            ? cardDetected
+            : (!_lastDetectedSource.IsAuto ? _lastDetectedSource : (LanguageCode?)null);
+        var target = !card.TargetLanguage.IsAuto ? card.TargetLanguage : _lastEffectiveTarget;
+
+        OcrPrimaryTranslationCompleted?.Invoke(
+            this,
+            new OcrPrimaryTranslationCompletedEventArgs(
+                TranslatedText: card.TranslatedText,
+                ProviderDisplayName: card.DisplayName,
+                DetectedSourceLanguage: detected,
+                TargetLanguage: target));
     }
 
     private void SyncOcrPromptModeFromSettings()
@@ -1600,6 +1734,12 @@ public sealed partial class TranslationPopupViewModel : ObservableObject
                 PromoteHistoryRecord(existingHistory);
             }
 
+            if (HasOcrContext)
+            {
+                BeginOcrPrimaryTrackingForCurrentCards();
+                EvaluateOcrPrimaryTranslationProgress();
+            }
+
             if (prioritizePolish)
             {
                 await TriggerAllPolishCardsAsync();
@@ -1611,6 +1751,10 @@ public sealed partial class TranslationPopupViewModel : ObservableObject
                 _activeSessionTask is { } runningTask)
             {
                 await runningTask;
+                if (HasOcrContext)
+                {
+                    EvaluateOcrPrimaryTranslationProgress();
+                }
             }
 
             NotifyLayoutChanged();
@@ -1627,6 +1771,7 @@ public sealed partial class TranslationPopupViewModel : ObservableObject
             if (guardReason != InputGuardReason.None)
             {
                 CancelActiveTranslation();
+                ResetOcrPrimaryRunTracking();
                 ServiceCards.Clear();
                 _displayedSessionKey = null;
                 _lastDetectedSource = routing.DetectedSourceLanguage;
@@ -1831,6 +1976,12 @@ public sealed partial class TranslationPopupViewModel : ObservableObject
         NotifyEmptyAndHistoryHintsChanged();
         NotifyLayoutChanged();
 
+        if (HasOcrContext)
+        {
+            BeginOcrPrimaryTrackingForCurrentCards();
+            EvaluateOcrPrimaryTranslationProgress();
+        }
+
         if (ServiceCards.Count == 0 || (translateCardsByProviderId.Count == 0 && polishCardsToRun.Count == 0))
         {
             return;
@@ -2003,6 +2154,11 @@ public sealed partial class TranslationPopupViewModel : ObservableObject
                                 _ = BackTranslateCardAsync(card.CardId, ct, expandCard: false);
                             }
                         }
+
+                        if (update.State is ProviderStreamState.Completed or ProviderStreamState.Failed or ProviderStreamState.Cancelled)
+                        {
+                            EvaluateOcrPrimaryTranslationProgress();
+                        }
                     }
 
                     if (update.DetectedSourceLanguage is { IsAuto: false } detected)
@@ -2036,7 +2192,29 @@ public sealed partial class TranslationPopupViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            EnqueueUi(() => ShowStatusError($"翻译调度发生错误：{ex.Message}"));
+            EnqueueUi(() =>
+            {
+                ShowStatusError($"翻译调度发生错误：{ex.Message}");
+                foreach (var pendingCard in translateCardsByProviderId.Values)
+                {
+                    if (pendingCard.IsLoading)
+                    {
+                        pendingCard.ApplyUpdate(new ProviderStreamUpdate(
+                            pendingCard.ProviderInstanceId,
+                            pendingCard.DisplayName,
+                            pendingCard.ProviderKind,
+                            ProviderStreamState.Failed,
+                            string.Empty,
+                            pendingCard.TranslatedText,
+                            null,
+                            targetLanguage,
+                            ex.Message,
+                            TimeSpan.Zero));
+                    }
+                }
+
+                EvaluateOcrPrimaryTranslationProgress();
+            });
         }
     }
 
@@ -2225,6 +2403,21 @@ public sealed partial class TranslationPopupViewModel : ObservableObject
                                 autoBackTriggered = true;
                                 _ = BackTranslateCardAsync(cardId, ct, expandCard: false);
                             }
+
+                            if (HasOcrContext && !_ocrPrimaryEmittedForCurrentRun && card.IsTranslateMode)
+                            {
+                                _ocrPrimaryEmittedForCurrentRun = true;
+                                EmitOcrPrimaryCompletedForCard(card);
+                            }
+                        }
+                        else if (update.State is ProviderStreamState.Failed or ProviderStreamState.Cancelled &&
+                                 HasOcrContext &&
+                                 !_ocrPrimaryEmittedForCurrentRun &&
+                                 !_ocrPrimaryFailedForCurrentRun &&
+                                 !ServiceCards.Any(c => c.IsTranslateMode && c.IsLoading))
+                        {
+                            _ocrPrimaryFailedForCurrentRun = true;
+                            OcrPrimaryTranslationFailed?.Invoke(this, EventArgs.Empty);
                         }
                     }
                 },
@@ -2236,17 +2429,28 @@ public sealed partial class TranslationPopupViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            EnqueueUi(() => card.ApplyUpdate(new ProviderStreamUpdate(
-                card.ProviderInstanceId,
-                card.DisplayName,
-                card.ProviderKind,
-                ProviderStreamState.Failed,
-                string.Empty,
-                card.TranslatedText,
-                null,
-                routing.TargetLanguage,
-                ex.Message,
-                TimeSpan.Zero)));
+            EnqueueUi(() =>
+            {
+                card.ApplyUpdate(new ProviderStreamUpdate(
+                    card.ProviderInstanceId,
+                    card.DisplayName,
+                    card.ProviderKind,
+                    ProviderStreamState.Failed,
+                    string.Empty,
+                    card.TranslatedText,
+                    null,
+                    routing.TargetLanguage,
+                    ex.Message,
+                    TimeSpan.Zero));
+                if (HasOcrContext &&
+                    !_ocrPrimaryEmittedForCurrentRun &&
+                    !_ocrPrimaryFailedForCurrentRun &&
+                    !ServiceCards.Any(c => c.IsTranslateMode && c.IsLoading))
+                {
+                    _ocrPrimaryFailedForCurrentRun = true;
+                    OcrPrimaryTranslationFailed?.Invoke(this, EventArgs.Empty);
+                }
+            });
         }
     }
 

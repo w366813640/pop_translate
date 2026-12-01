@@ -79,33 +79,16 @@ public sealed class ScreenshotInPlaceOverlayIntegrationTests : IDisposable
                 ]);
         };
 
-        harness.TranslationProvider.Handler = (req, _, _) =>
-        {
-            if (req.Text.Contains("[[#0]]", StringComparison.Ordinal))
-            {
-                return Task.FromResult(new TranslationResult(
-                    ProviderInstanceId: "test-llm",
-                    ProviderDisplayName: "Test LLM",
-                    ProviderKind: ProviderKind.OpenAiCompatible,
-                    TranslatedText: "[[#0]]\n你好贴图世界\n[[#1]]\n确认操作",
-                    DetectedSourceLanguage: LanguageCode.English,
-                    TargetLanguage: req.TargetLanguage,
-                    IsSuccess: true,
-                    ErrorMessage: null,
-                    Elapsed: TimeSpan.FromMilliseconds(10)));
-            }
-
-            return Task.FromResult(new TranslationResult(
-                ProviderInstanceId: "test-llm",
-                ProviderDisplayName: "Test LLM",
-                ProviderKind: ProviderKind.OpenAiCompatible,
-                TranslatedText: "你好贴图世界\n确认操作",
-                DetectedSourceLanguage: LanguageCode.English,
-                TargetLanguage: req.TargetLanguage,
-                IsSuccess: true,
-                ErrorMessage: null,
-                Elapsed: TimeSpan.FromMilliseconds(10)));
-        };
+        harness.TranslationProvider.Handler = (req, _, _) => Task.FromResult(new TranslationResult(
+            ProviderInstanceId: "test-llm",
+            ProviderDisplayName: "Test LLM",
+            ProviderKind: ProviderKind.OpenAiCompatible,
+            TranslatedText: "你好贴图世界\n\n确认操作",
+            DetectedSourceLanguage: LanguageCode.English,
+            TargetLanguage: req.TargetLanguage,
+            IsSuccess: true,
+            ErrorMessage: null,
+            Elapsed: TimeSpan.FromMilliseconds(10)));
 
         harness.CaptureService.NextScreenshot = screenshot;
 
@@ -142,6 +125,10 @@ public sealed class ScreenshotInPlaceOverlayIntegrationTests : IDisposable
         await triggerTask.WaitAsync(TimeSpan.FromSeconds(5));
         await harness.OverlayHost.WaitForTranslatedCountAsync(expectedCount: 1, TimeSpan.FromSeconds(5));
 
+        var singleProviderRequest = Assert.Single(harness.TranslationProvider.Requests);
+        Assert.Equal("Hello overlay world\n\nConfirm action", singleProviderRequest.Text);
+        Assert.DoesNotContain("[[#", singleProviderRequest.Text, StringComparison.Ordinal);
+
         var translatedCall = Assert.Single(harness.OverlayHost.ShowTranslatedCalls);
         Assert.Equal(360, translatedCall.Backdrop.PixelWidth);
         Assert.Equal(180, translatedCall.Backdrop.PixelHeight);
@@ -152,7 +139,7 @@ public sealed class ScreenshotInPlaceOverlayIntegrationTests : IDisposable
         // Light background (250,250,252) -> dark WCAG ink (20,22,26)
         Assert.Equal((byte)20, translatedCall.Backdrop.Blocks[0].ForegroundR);
         Assert.Equal(
-            "你好贴图世界\n确认操作",
+            "你好贴图世界\n\n确认操作",
             harness.PopupViewModel.ServiceCards.Single().TranslatedText);
     }
 
@@ -265,21 +252,32 @@ public sealed class ScreenshotInPlaceOverlayIntegrationTests : IDisposable
         await harness.OverlayHost.WaitForTranslatedCountAsync(expectedCount: 1, TimeSpan.FromSeconds(3));
 
         Assert.Equal(1, harness.WindowsOcrProvider.CallCount);
+        Assert.Single(harness.TranslationProvider.Requests);
         Assert.Equal("系统设置", harness.OverlayHost.ShowTranslatedCalls[0].Backdrop.Blocks.Single().TranslatedText);
         // Dark background (24,26,32) -> light WCAG ink (246,248,252)
         Assert.Equal((byte)246, harness.OverlayHost.ShowTranslatedCalls[0].Backdrop.Blocks.Single().ForegroundR);
 
-        // User switches target language in companion popup to Japanese -> overlay shows updating loading state and re-translates cached regions
+        // User switches target language in companion popup to Japanese -> overlay shows updating loading state and reuses popup's SINGLE request
         harness.PopupViewModel.SelectedTargetLanguage =
             harness.PopupViewModel.TargetLanguageOptions.First(x => x.Code == LanguageCode.Japanese);
 
         await harness.OverlayHost.WaitForTranslatedCountAsync(expectedCount: 2, TimeSpan.FromSeconds(3));
 
-        // OCR must NOT be re-invoked!
+        // OCR must NOT be re-invoked, and provider must be invoked EXACTLY 1 TIME for Japanese (2 total)!
         Assert.Equal(1, harness.WindowsOcrProvider.CallCount);
+        Assert.Equal(2, harness.TranslationProvider.Requests.Count);
         Assert.Equal(2, harness.OverlayHost.ShowLoadingCalls.Count);
         Assert.True(harness.OverlayHost.ShowLoadingCalls[1].IsUpdatingExisting);
+        Assert.Equal("システム設定", harness.PopupViewModel.ServiceCards.Single().TranslatedText);
         Assert.Equal("システム設定", harness.OverlayHost.ShowTranslatedCalls[1].Backdrop.Blocks.Single().TranslatedText);
+
+        // Switching back to Chinese hits popup session history cache -> 0 new provider calls AND overlay updates cleanly!
+        harness.PopupViewModel.SelectedTargetLanguage =
+            harness.PopupViewModel.TargetLanguageOptions.First(x => x.Code == LanguageCode.ChineseSimplified);
+
+        await harness.OverlayHost.WaitForTranslatedCountAsync(expectedCount: 3, TimeSpan.FromSeconds(3));
+        Assert.Equal(2, harness.TranslationProvider.Requests.Count);
+        Assert.Equal("系统设置", harness.OverlayHost.ShowTranslatedCalls[2].Backdrop.Blocks.Single().TranslatedText);
     }
 
     [Fact]
@@ -308,31 +306,19 @@ public sealed class ScreenshotInPlaceOverlayIntegrationTests : IDisposable
                 new OcrTextRegion("Cancelable body", new ScreenRect(16, 80, 220, 28)),
             ]));
 
-        // 1. In-flight overlay batch translation is cancelled cleanly when PopupHidden fires (even on click-outside where popup stream finishes)
-        var overlayBatchStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var overlayBatchCancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        // 1. In-flight translation dismissed via PopupHidden hides overlay immediately and ignores late background completion
+        var translationStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseTranslation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         harness.TranslationProvider.Handler = async (req, _, ct) =>
         {
-            if (req.Text.Contains("[[#0]]", StringComparison.Ordinal))
-            {
-                overlayBatchStarted.TrySetResult();
-                try
-                {
-                    await Task.Delay(TimeSpan.FromSeconds(10), ct);
-                }
-                catch (OperationCanceledException)
-                {
-                    overlayBatchCancelled.TrySetResult();
-                    throw;
-                }
-            }
-
+            translationStarted.TrySetResult();
+            await releaseTranslation.Task.WaitAsync(ct);
             return new TranslationResult(
                 ProviderInstanceId: "test-llm",
                 ProviderDisplayName: "Test LLM",
                 ProviderKind: ProviderKind.OpenAiCompatible,
-                TranslatedText: "可取消的贴图块",
+                TranslatedText: "已取消标题\n\n已取消正文",
                 DetectedSourceLanguage: LanguageCode.English,
                 TargetLanguage: req.TargetLanguage,
                 IsSuccess: true,
@@ -341,14 +327,16 @@ public sealed class ScreenshotInPlaceOverlayIntegrationTests : IDisposable
         };
 
         var inFlightTrigger = harness.Coordinator.TriggerScreenshotTranslationAsync(forceSilentCopyOnly: false);
-        await overlayBatchStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await translationStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
         Assert.True(harness.OverlayHost.IsOverlayVisible);
 
-        // User closes/hides popup while overlay translation is still in flight
+        // User clicks outside / hides popup while single shared translation is still in flight
         harness.PopupHost.RaisePopupHidden();
+        Assert.False(harness.OverlayHost.IsOverlayVisible);
 
-        await overlayBatchCancelled.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        releaseTranslation.TrySetResult();
         await inFlightTrigger.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Single(harness.TranslationProvider.Requests);
         Assert.False(harness.OverlayHost.IsOverlayVisible);
         Assert.Empty(harness.OverlayHost.ShowTranslatedCalls);
 
@@ -357,9 +345,7 @@ public sealed class ScreenshotInPlaceOverlayIntegrationTests : IDisposable
             ProviderInstanceId: "test-llm",
             ProviderDisplayName: "Test LLM",
             ProviderKind: ProviderKind.OpenAiCompatible,
-            TranslatedText: req.Text.Contains("[[#0]]", StringComparison.Ordinal)
-                ? "[[#0]]\n已完成的标题\n[[#1]]\n已完成的正文"
-                : "已完成的贴图译文",
+            TranslatedText: "已完成的标题\n\n已完成的正文",
             DetectedSourceLanguage: LanguageCode.English,
             TargetLanguage: req.TargetLanguage,
             IsSuccess: true,
@@ -586,27 +572,78 @@ public sealed class ScreenshotInPlaceOverlayIntegrationTests : IDisposable
         Assert.Equal("识别翻译中...", ScreenshotTranslationOverlayWindow.ResolveLoadingStatusText(isUpdatingExisting: false));
         Assert.Equal("切换语言重译中...", ScreenshotTranslationOverlayWindow.ResolveLoadingStatusText(isUpdatingExisting: true));
 
-        // 3. Peek-Original Hybrid Press-and-Hold + Click-Toggle State Machine
+        // 3. Momentary Press-to-Peek State Machine (Toolbar Button + Overlay Surface + 4px Drag Threshold)
+        Assert.Equal(4, ScreenshotTranslationOverlayWindow.DragThresholdPixels);
         var peek = new ScreenshotTranslationOverlayWindow.PeekOriginalController();
         Assert.False(peek.IsPeekingOriginal);
 
-        // Press-and-hold peeks while held, then restores translated view when released after hold threshold
+        // Toolbar press immediately peeks original; release immediately restores translated text regardless of duration (never sticky-toggles!)
         peek.BeginPress();
         Assert.True(peek.IsPeekingOriginal);
         peek.EndPress(wasHoldGesture: true);
         Assert.False(peek.IsPeekingOriginal);
 
-        // Short click toggles pinned peek ON, second short click toggles pinned peek OFF
         peek.BeginPress();
         Assert.True(peek.IsPeekingOriginal);
-        peek.EndPress(wasHoldGesture: false);
-        Assert.True(peek.IsPeekingOriginal);
-
-        peek.BeginPress();
         peek.EndPress(wasHoldGesture: false);
         Assert.False(peek.IsPeekingOriginal);
 
-        // 4. XAML Visual Layer Separation (CompositeCaptureRoot vs Outer Chrome) & Non-Activating Win32 Wiring
+        peek.BeginPress();
+        Assert.True(peek.IsPeekingOriginal);
+        peek.EndPress();
+        Assert.False(peek.IsPeekingOriginal);
+
+        // Surface left-press on translated overlay immediately peeks original; short release restores translated view immediately
+        peek.BeginSurfacePress(
+            hasTranslatedBackdrop: true,
+            cursorPx: new ScreenPoint(100, 100),
+            windowPosPx: new ScreenPoint(200, 150));
+        Assert.True(peek.IsSurfacePointerDown);
+        Assert.True(peek.IsPeekingOriginal);
+        Assert.False(peek.HasDraggedSurface);
+
+        // Sub-threshold click jitter (< 4px) does NOT start window drag while keeping momentary peek active
+        Assert.False(peek.UpdateSurfaceMove(new ScreenPoint(103, 97), out _));
+        Assert.False(peek.HasDraggedSurface);
+        Assert.True(peek.IsPeekingOriginal);
+
+        // Short click release without drag immediately restores translated overlay (IsPeekingOriginal == false)
+        peek.EndSurfacePress();
+        Assert.False(peek.IsSurfacePointerDown);
+        Assert.False(peek.HasDraggedSurface);
+        Assert.False(peek.IsPeekingOriginal);
+
+        // Dragging >= 4px while holding repositions window and still restores IsPeekingOriginal == false immediately on release/capture-lost
+        peek.BeginSurfacePress(
+            hasTranslatedBackdrop: true,
+            cursorPx: new ScreenPoint(100, 100),
+            windowPosPx: new ScreenPoint(200, 150));
+        Assert.True(peek.IsPeekingOriginal);
+        Assert.True(peek.UpdateSurfaceMove(new ScreenPoint(104, 100), out var thresholdPos));
+        Assert.True(peek.HasDraggedSurface);
+        Assert.Equal(new ScreenPoint(204, 150), thresholdPos);
+        Assert.True(peek.UpdateSurfaceMove(new ScreenPoint(125, 118), out var movedPos));
+        Assert.Equal(new ScreenPoint(225, 168), movedPos);
+        Assert.True(peek.IsPeekingOriginal);
+
+        peek.EndSurfacePress();
+        Assert.False(peek.IsPeekingOriginal);
+        Assert.False(peek.IsSurfacePointerDown);
+        Assert.False(peek.HasDraggedSurface);
+
+        // Surface press while still loading (hasTranslatedBackdrop == false) allows >= 4px drag without activating peek
+        peek.BeginSurfacePress(
+            hasTranslatedBackdrop: false,
+            cursorPx: new ScreenPoint(50, 50),
+            windowPosPx: new ScreenPoint(300, 220));
+        Assert.True(peek.IsSurfacePointerDown);
+        Assert.False(peek.IsPeekingOriginal);
+        Assert.True(peek.UpdateSurfaceMove(new ScreenPoint(50, 56), out var loadingMovedPos));
+        Assert.Equal(new ScreenPoint(300, 226), loadingMovedPos);
+        peek.EndSurfacePress();
+        Assert.False(peek.IsSurfacePointerDown);
+
+        // 4. XAML Visual Layer Separation, Ultra-Minimal Toolbar ("原文" + "×" only, no Copy button) & Non-Activating Win32 Wiring
         var repoRoot = FindRepoRoot();
         var overlayXaml = await File.ReadAllTextAsync(
             Path.Combine(repoRoot, "src", "PopTranslate.App", "Windows", "ScreenshotTranslationOverlayWindow.xaml"));
@@ -622,17 +659,21 @@ public sealed class ScreenshotInPlaceOverlayIntegrationTests : IDisposable
         Assert.True(floatingToolbarIndex > captureRootStart, "Floating micro-toolbar must be declared outside CompositeCaptureRoot.");
         Assert.Contains("x:Name=\"BackdropImage\"", overlayXaml, StringComparison.Ordinal);
         Assert.Contains("x:Name=\"TranslatedBlocksCanvas\"", overlayXaml, StringComparison.Ordinal);
-        Assert.Contains("对比原图", overlayXaml, StringComparison.Ordinal);
-        Assert.Contains("复制译图", overlayXaml, StringComparison.Ordinal);
+        Assert.Contains("PointerCanceled=\"RootGrid_PointerCanceled\"", overlayXaml, StringComparison.Ordinal);
+        Assert.Contains("x:Name=\"PeekOriginalButton\"", overlayXaml, StringComparison.Ordinal);
+        Assert.Contains("Text=\"原文\"", overlayXaml, StringComparison.Ordinal);
+        Assert.Contains("x:Name=\"CloseOverlayButton\"", overlayXaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("CopyTranslatedImageButton", overlayXaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("CopyImageLabel", overlayXaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("复制译图", overlayXaml, StringComparison.Ordinal);
 
         Assert.Contains("ConfigureNoActivateOverlayWindow(", overlayCs, StringComparison.Ordinal);
         Assert.Contains("SetWindowTopMost(", overlayCs, StringComparison.Ordinal);
         Assert.Contains("MoveAndResizeWindow(", overlayCs, StringComparison.Ordinal);
         Assert.Contains("ShowWindowNoActivate(", overlayCs, StringComparison.Ordinal);
-        Assert.Contains("ClipboardLoopGuard.SuppressFor(TimeSpan.FromMilliseconds(1200))", overlayCs, StringComparison.Ordinal);
-        Assert.Contains("RenderTargetBitmap", overlayCs, StringComparison.Ordinal);
-        Assert.Contains("BitmapEncoder.PngEncoderId", overlayCs, StringComparison.Ordinal);
         Assert.Contains("ToolTipService.SetToolTip(", overlayCs, StringComparison.Ordinal);
+        Assert.DoesNotContain("CopyTranslatedImageButton", overlayCs, StringComparison.Ordinal);
+        Assert.DoesNotContain("_isPinnedPeek", overlayCs, StringComparison.Ordinal);
 
         // Cross-DPI Viewbox surface, drag start size capture, peek-hold guard, ArrayPool LOH hygiene & UI thread marshalling
         var viewboxIndex = overlayXaml.IndexOf("<Viewbox", StringComparison.Ordinal);
@@ -717,6 +758,398 @@ public sealed class ScreenshotInPlaceOverlayIntegrationTests : IDisposable
         Assert.Single(harness.OverlayHost.ShowLoadingCalls);
         Assert.Single(harness.OverlayHost.ShowTranslatedCalls);
         Assert.Equal("日本語訳", harness.PopupViewModel.ServiceCards.Single().TranslatedText);
+    }
+
+    [Fact]
+    public async Task TranslationPopupViewModel_OcrPrimaryTranslationEvents_HandlePriorityFailoverCacheGuardAndRetry()
+    {
+        using var harness = await CreateHarnessAsync(s =>
+        {
+            s.EnableLongTextGuard = true;
+            s.LongTextGuardThreshold = 100;
+            s.Providers =
+            [
+                new ProviderInstanceConfig
+                {
+                    Id = "card-primary",
+                    DisplayName = "Primary LLM",
+                    Kind = ProviderKind.OpenAiCompatible,
+                    Role = ProviderRole.Translate,
+                    Enabled = true,
+                    SortOrder = 0,
+                    BaseUrl = "https://mock.local/v1",
+                    Model = "gpt-4o-mini",
+                    EncryptedApiKey = "sk-1",
+                },
+                new ProviderInstanceConfig
+                {
+                    Id = "card-secondary",
+                    DisplayName = "Secondary LLM",
+                    Kind = ProviderKind.OpenAiCompatible,
+                    Role = ProviderRole.Translate,
+                    Enabled = true,
+                    SortOrder = 1,
+                    BaseUrl = "https://mock.local/v1",
+                    Model = "gpt-4o-mini",
+                    EncryptedApiKey = "sk-2",
+                },
+            ];
+        });
+
+        var vm = harness.PopupViewModel;
+        var completedEvents = new List<OcrPrimaryTranslationCompletedEventArgs>();
+        var failedCount = 0;
+        vm.OcrPrimaryTranslationCompleted += (_, args) => completedEvents.Add(args);
+        vm.OcrPrimaryTranslationFailed += (_, _) => Interlocked.Increment(ref failedCount);
+
+        // 1. Non-OCR translation does NOT emit OCR primary events
+        await vm.TranslateTextAsync("Regular text", isFromOcr: false);
+        Assert.Empty(completedEvents);
+        Assert.Equal(0, failedCount);
+
+        var screenshot = await CreateSolidBgraScreenshotAsync(
+            width: 240,
+            height: 100,
+            bgR: 250,
+            bgG: 250,
+            bgB: 250,
+            captureBounds: new ScreenRect(100, 100, 240, 100));
+
+        // 2. Card #2 finishes faster, Card #1 succeeds slightly later -> highest-priority Card #1 wins and fires ONCE
+        harness.TranslationProvider.Handler = async (req, cfg, ct) =>
+        {
+            if (cfg.Id == "card-primary")
+            {
+                await Task.Delay(35, ct);
+                return new TranslationResult(
+                    cfg.Id,
+                    cfg.DisplayName,
+                    ProviderKind.OpenAiCompatible,
+                    $"主译：{req.Text}",
+                    LanguageCode.English,
+                    req.TargetLanguage,
+                    IsSuccess: true,
+                    ErrorMessage: null,
+                    Elapsed: TimeSpan.FromMilliseconds(35));
+            }
+
+            return new TranslationResult(
+                cfg.Id,
+                cfg.DisplayName,
+                ProviderKind.OpenAiCompatible,
+                $"备译：{req.Text}",
+                LanguageCode.English,
+                req.TargetLanguage,
+                IsSuccess: true,
+                ErrorMessage: null,
+                Elapsed: TimeSpan.FromMilliseconds(5));
+        };
+
+        vm.BeginOcrCapture(screenshot);
+        await vm.TranslateTextAsync("Priority check", isFromOcr: true);
+
+        var firstCompleted = Assert.Single(completedEvents);
+        Assert.Equal("主译：Priority check", firstCompleted.TranslatedText);
+        Assert.Equal("Primary LLM", firstCompleted.ProviderDisplayName);
+        Assert.Equal(LanguageCode.English, firstCompleted.DetectedSourceLanguage);
+        Assert.Equal(LanguageCode.ChineseSimplified, firstCompleted.TargetLanguage);
+        Assert.Equal(0, failedCount);
+        completedEvents.Clear();
+
+        // Retrying a card when the session run ALREADY succeeded does NOT double-emit OcrPrimaryTranslationCompleted
+        await vm.ServiceCards[0].RetryCommand.ExecuteAsync(null);
+        Assert.Empty(completedEvents);
+
+        // 3. Repeating exact same OCR query hits _displayedSessionKey cache immediately with 0 provider calls
+        var callsBeforeDisplayedCacheHit = harness.TranslationProvider.Requests.Count;
+        await vm.TranslateTextAsync("Priority check", isFromOcr: true, resetLanguageSelection: false);
+        Assert.Equal(callsBeforeDisplayedCacheHit, harness.TranslationProvider.Requests.Count);
+        var cachedCompleted = Assert.Single(completedEvents);
+        Assert.Equal("主译：Priority check", cachedCompleted.TranslatedText);
+        completedEvents.Clear();
+
+        // 4. Card #1 fails, Card #2 succeeds -> failover emits Card #2 once!
+        harness.TranslationProvider.Handler = (req, cfg, _) =>
+        {
+            if (cfg.Id == "card-primary")
+            {
+                return Task.FromResult(new TranslationResult(
+                    cfg.Id,
+                    cfg.DisplayName,
+                    ProviderKind.OpenAiCompatible,
+                    string.Empty,
+                    null,
+                    req.TargetLanguage,
+                    IsSuccess: false,
+                    ErrorMessage: "HTTP 503",
+                    Elapsed: TimeSpan.FromMilliseconds(5)));
+            }
+
+            return Task.FromResult(new TranslationResult(
+                cfg.Id,
+                cfg.DisplayName,
+                ProviderKind.OpenAiCompatible,
+                $"容灾译文：{req.Text}",
+                LanguageCode.English,
+                req.TargetLanguage,
+                IsSuccess: true,
+                ErrorMessage: null,
+                Elapsed: TimeSpan.FromMilliseconds(8)));
+        };
+
+        await vm.TranslateTextAsync("Failover check", isFromOcr: true, resetLanguageSelection: false);
+        var failoverCompleted = Assert.Single(completedEvents);
+        Assert.Equal("容灾译文：Failover check", failoverCompleted.TranslatedText);
+        Assert.Equal("Secondary LLM", failoverCompleted.ProviderDisplayName);
+        Assert.Equal(0, failedCount);
+        completedEvents.Clear();
+
+        // 5. All cards fail -> emits OcrPrimaryTranslationFailed once; subsequent single-card retry succeeds -> emits OcrPrimaryTranslationCompleted!
+        var allowRetrySuccess = false;
+        harness.TranslationProvider.Handler = (req, cfg, _) =>
+        {
+            if (allowRetrySuccess && cfg.Id == "card-primary")
+            {
+                return Task.FromResult(new TranslationResult(
+                    cfg.Id,
+                    cfg.DisplayName,
+                    ProviderKind.OpenAiCompatible,
+                    "重试恢复译文",
+                    LanguageCode.English,
+                    req.TargetLanguage,
+                    IsSuccess: true,
+                    ErrorMessage: null,
+                    Elapsed: TimeSpan.FromMilliseconds(5)));
+            }
+
+            return Task.FromResult(new TranslationResult(
+                cfg.Id,
+                cfg.DisplayName,
+                ProviderKind.OpenAiCompatible,
+                string.Empty,
+                null,
+                req.TargetLanguage,
+                IsSuccess: false,
+                ErrorMessage: "Offline",
+                Elapsed: TimeSpan.FromMilliseconds(5)));
+        };
+
+        await vm.TranslateTextAsync("All fail check", isFromOcr: true, resetLanguageSelection: false);
+        Assert.Empty(completedEvents);
+        Assert.Equal(1, failedCount);
+
+        allowRetrySuccess = true;
+        await vm.ServiceCards[0].RetryCommand.ExecuteAsync(null);
+        var retryCompleted = Assert.Single(completedEvents);
+        Assert.Equal("重试恢复译文", retryCompleted.TranslatedText);
+        completedEvents.Clear();
+
+        // 6. LongText input guard pauses without firing Failed; ConfirmPendingGuardAsync then runs and fires Completed
+        var longOcrText = string.Join(' ', Enumerable.Repeat("long paragraph word", 12));
+        Assert.True(longOcrText.Length > 100);
+        await vm.TranslateTextAsync(longOcrText, isFromOcr: true, resetLanguageSelection: false);
+        Assert.True(vm.HasPendingInputGuard);
+        Assert.Empty(completedEvents);
+        Assert.Equal(1, failedCount);
+
+        await vm.ConfirmPendingGuardCommand.ExecuteAsync(null);
+        Assert.Single(completedEvents);
+        completedEvents.Clear();
+
+        // 7. Zero active non-deferred translate cards (without guard) immediately fires OcrPrimaryTranslationFailed
+        var disabledSettings = harness.SettingsStore.Current.Clone();
+        foreach (var p in disabledSettings.Providers)
+        {
+            p.Enabled = false;
+        }
+
+        await harness.SettingsStore.SaveAsync(disabledSettings);
+        await vm.TranslateTextAsync("No providers text", isFromOcr: true, resetLanguageSelection: false);
+        Assert.Empty(completedEvents);
+        Assert.Equal(2, failedCount);
+    }
+
+    [Fact]
+    public async Task AppCoordinator_OverlayReuse_HandlesFailoverDictionaryGlossFailureDismissalAndRerunOcrWithZeroDuplicateRequests()
+    {
+        using var harness = await CreateHarnessAsync(s =>
+        {
+            s.Providers =
+            [
+                new ProviderInstanceConfig
+                {
+                    Id = "primary-card",
+                    DisplayName = "Primary Card",
+                    Kind = ProviderKind.OpenAiCompatible,
+                    Role = ProviderRole.Translate,
+                    Enabled = true,
+                    SortOrder = 0,
+                    BaseUrl = "https://mock.local/v1",
+                    Model = "gpt-4o-mini",
+                    EncryptedApiKey = "sk-1",
+                },
+                new ProviderInstanceConfig
+                {
+                    Id = "backup-card",
+                    DisplayName = "Backup Card",
+                    Kind = ProviderKind.OpenAiCompatible,
+                    Role = ProviderRole.Translate,
+                    Enabled = true,
+                    SortOrder = 1,
+                    BaseUrl = "https://mock.local/v1",
+                    Model = "gpt-4o-mini",
+                    EncryptedApiKey = "sk-2",
+                },
+            ];
+        });
+
+        var screenshot = await CreateSolidBgraScreenshotAsync(
+            width: 280,
+            height: 120,
+            bgR: 250,
+            bgG: 250,
+            bgB: 252,
+            captureBounds: new ScreenRect(120, 120, 280, 120));
+        harness.CaptureService.NextScreenshot = screenshot;
+
+        // 1. Card #1 fails, Card #2 succeeds with dictionary entry -> Popup shows full dictionary, Overlay shows concise gloss, 1 request per card!
+        const string fullDictionaryEntry = """
+            1. **Phonetics**: UK /ˈset.ɪŋz/ | US /ˈset̬.ɪŋz/
+            2. **POS & Meanings**: n. 设置；偏好设置
+            3. **Examples**:
+            - Open settings. 打开设置。
+            """;
+
+        harness.WindowsOcrProvider.Handler = (_, _, _) => Task.FromResult(new OcrResult(
+            IsSuccess: true,
+            Text: "Settings",
+            DetectedLanguage: LanguageCode.English,
+            ProviderKind: OcrProviderKind.WindowsNative,
+            ErrorMessage: null,
+            Elapsed: TimeSpan.FromMilliseconds(5),
+            Regions: [new OcrTextRegion("Settings", new ScreenRect(20, 24, 120, 32))]));
+
+        harness.TranslationProvider.Handler = (req, cfg, _) =>
+        {
+            if (cfg.Id == "primary-card")
+            {
+                return Task.FromResult(new TranslationResult(
+                    cfg.Id,
+                    cfg.DisplayName,
+                    ProviderKind.OpenAiCompatible,
+                    string.Empty,
+                    null,
+                    req.TargetLanguage,
+                    IsSuccess: false,
+                    ErrorMessage: "Primary down",
+                    Elapsed: TimeSpan.FromMilliseconds(5)));
+            }
+
+            return Task.FromResult(new TranslationResult(
+                cfg.Id,
+                cfg.DisplayName,
+                ProviderKind.OpenAiCompatible,
+                fullDictionaryEntry,
+                LanguageCode.English,
+                req.TargetLanguage,
+                IsSuccess: true,
+                ErrorMessage: null,
+                Elapsed: TimeSpan.FromMilliseconds(8)));
+        };
+
+        await harness.Coordinator.TriggerScreenshotTranslationAsync(forceSilentCopyOnly: false);
+        await harness.OverlayHost.WaitForTranslatedCountAsync(expectedCount: 1, TimeSpan.FromSeconds(3));
+
+        // Exactly 2 calls total (1 for primary-card, 1 for backup-card — ZERO extra overlay TranslateBlocksAsync calls!)
+        Assert.Equal(2, harness.TranslationProvider.Requests.Count);
+        Assert.Contains("Phonetics", harness.PopupViewModel.ServiceCards[1].TranslatedText, StringComparison.Ordinal);
+        Assert.Equal(
+            "设置；偏好设置",
+            harness.OverlayHost.ShowTranslatedCalls[0].Backdrop.Blocks.Single().TranslatedText);
+
+        // 2. All providers fail -> loading overlay is immediately dismissed (never stuck on 识别翻译中...), then single-card retry restores overlay!
+        var retryReady = false;
+        harness.WindowsOcrProvider.Handler = (_, _, _) => Task.FromResult(new OcrResult(
+            IsSuccess: true,
+            Text: "Network retry test",
+            DetectedLanguage: LanguageCode.English,
+            ProviderKind: OcrProviderKind.WindowsNative,
+            ErrorMessage: null,
+            Elapsed: TimeSpan.FromMilliseconds(5),
+            Regions: [new OcrTextRegion("Network retry test", new ScreenRect(20, 24, 200, 32))]));
+
+        harness.TranslationProvider.Handler = (req, cfg, _) =>
+        {
+            if (retryReady && cfg.Id == "primary-card")
+            {
+                return Task.FromResult(new TranslationResult(
+                    cfg.Id,
+                    cfg.DisplayName,
+                    ProviderKind.OpenAiCompatible,
+                    "网络重试成功",
+                    LanguageCode.English,
+                    req.TargetLanguage,
+                    IsSuccess: true,
+                    ErrorMessage: null,
+                    Elapsed: TimeSpan.FromMilliseconds(5)));
+            }
+
+            return Task.FromResult(new TranslationResult(
+                cfg.Id,
+                cfg.DisplayName,
+                ProviderKind.OpenAiCompatible,
+                string.Empty,
+                null,
+                req.TargetLanguage,
+                IsSuccess: false,
+                ErrorMessage: "All down",
+                Elapsed: TimeSpan.FromMilliseconds(5)));
+        };
+
+        await harness.Coordinator.TriggerScreenshotTranslationAsync(forceSilentCopyOnly: false);
+        Assert.False(harness.OverlayHost.IsOverlayVisible);
+        Assert.Single(harness.OverlayHost.ShowTranslatedCalls);
+
+        retryReady = true;
+        await harness.PopupViewModel.ServiceCards[0].RetryCommand.ExecuteAsync(null);
+        await harness.OverlayHost.WaitForTranslatedCountAsync(expectedCount: 2, TimeSpan.FromSeconds(3));
+        Assert.True(harness.OverlayHost.IsOverlayVisible);
+        Assert.Equal("网络重试成功", harness.OverlayHost.ShowTranslatedCalls[1].Backdrop.Blocks.Single().TranslatedText);
+
+        // 3. RerunOcrAsync refreshes OCR regions and updates overlay with zero duplicate translation requests
+        harness.TranslationProvider.Requests.Clear();
+        harness.WindowsOcrProvider.Handler = (_, _, _) => Task.FromResult(new OcrResult(
+            IsSuccess: true,
+            Text: "First rerun line\nSecond rerun line",
+            DetectedLanguage: LanguageCode.English,
+            ProviderKind: OcrProviderKind.WindowsNative,
+            ErrorMessage: null,
+            Elapsed: TimeSpan.FromMilliseconds(5),
+            Regions:
+            [
+                new OcrTextRegion("First rerun line", new ScreenRect(20, 16, 200, 26)),
+                new OcrTextRegion("Second rerun line", new ScreenRect(20, 74, 200, 26)),
+            ]));
+
+        harness.TranslationProvider.Handler = (req, cfg, _) => Task.FromResult(new TranslationResult(
+            cfg.Id,
+            cfg.DisplayName,
+            ProviderKind.OpenAiCompatible,
+            "重识别第一行\n\n重识别第二行",
+            LanguageCode.English,
+            req.TargetLanguage,
+            IsSuccess: true,
+            ErrorMessage: null,
+            Elapsed: TimeSpan.FromMilliseconds(5)));
+
+        await harness.PopupViewModel.RerunOcrCommand.ExecuteAsync(null);
+        await harness.OverlayHost.WaitForTranslatedCountAsync(expectedCount: 3, TimeSpan.FromSeconds(3));
+
+        // 2 enabled cards -> 2 requests total (1 per card, 0 duplicate overlay requests!)
+        Assert.Equal(2, harness.TranslationProvider.Requests.Count);
+        Assert.Equal(2, harness.OverlayHost.ShowTranslatedCalls[2].Backdrop.Blocks.Count);
+        Assert.Equal("重识别第一行", harness.OverlayHost.ShowTranslatedCalls[2].Backdrop.Blocks[0].TranslatedText);
+        Assert.Equal("重识别第二行", harness.OverlayHost.ShowTranslatedCalls[2].Backdrop.Blocks[1].TranslatedText);
     }
 
     private static string FindRepoRoot()

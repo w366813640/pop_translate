@@ -13,6 +13,7 @@
         PointerMoved="RootGrid_PointerMoved"
         PointerReleased="RootGrid_PointerReleased"
         PointerCaptureLost="RootGrid_PointerCaptureLost"
+        PointerCanceled="RootGrid_PointerCanceled"
         PreviewKeyDown="RootGrid_PreviewKeyDown">
 
         <!-- Pure image + translated blocks capture surface (copied images include ONLY this Grid!) -->
@@ -97,14 +98,14 @@
             </Border.OpacityTransition>
 
             <StackPanel Orientation="Horizontal" Spacing="2" VerticalAlignment="Center">
-                <!-- 1) 对比原图 (Press-and-Hold + Click-Toggle) -->
+                <!-- 1) 原文 (Momentary Press-and-Hold Peek) -->
                 <Button
                     x:Name="PeekOriginalButton"
                     Style="{StaticResource PopTranslateMicroChipButtonStyle}"
                     Height="24"
                     Padding="6,0"
-                    AutomationProperties.Name="对比原图"
-                    ToolTipService.ToolTip="对比原图（按住预览 / 点击锁定切换）">
+                    AutomationProperties.Name="原文"
+                    ToolTipService.ToolTip="按住对比原图">
                     <Border
                         x:Name="PeekOriginalHighlightBorder"
                         CornerRadius="4"
@@ -121,36 +122,12 @@
                                 FontSize="11"
                                 VerticalAlignment="Center"
                                 Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                Text="对比原图" />
+                                Text="原文" />
                         </StackPanel>
                     </Border>
                 </Button>
 
-                <!-- 2) 复制译图 -->
-                <Button
-                    x:Name="CopyTranslatedImageButton"
-                    Style="{StaticResource PopTranslateMicroChipButtonStyle}"
-                    Height="24"
-                    Padding="6,0"
-                    Click="CopyTranslatedImageButton_Click"
-                    AutomationProperties.Name="复制译图"
-                    ToolTipService.ToolTip="复制译图">
-                    <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
-                        <FontIcon
-                            x:Name="CopyImageIcon"
-                            FontSize="11"
-                            Glyph="&#xE8C8;"
-                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                        <TextBlock
-                            x:Name="CopyImageLabel"
-                            FontSize="11"
-                            VerticalAlignment="Center"
-                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                            Text="复制译图" />
-                    </StackPanel>
-                </Button>
-
-                <!-- 3) 关闭贴图 (×) -->
+                <!-- 2) 关闭贴图 (×) -->
                 <Button
                     x:Name="CloseOverlayButton"
                     Style="{StaticResource PopTranslateMicroIconButtonStyle}"
