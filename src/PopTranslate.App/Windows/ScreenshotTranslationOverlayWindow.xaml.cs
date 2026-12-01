@@ -27,8 +27,14 @@ public sealed partial class ScreenshotTranslationOverlayWindow : Window, IScreen
     public const int DragThresholdPixels = 4;
 
     private const double RenderedBlockLineHeightFactor = 1.32;
+    private const double BannerActionsWidthDips = 90;
+    private const double BannerLoadingWidthDips = 114;
+    private const double BannerUpdatingWidthDips = 132;
+    private const double BannerHeightDips = 30;
+    private const double BannerGapDips = 6;
 
     private readonly IWindowHelperService _windowHelperService;
+    private readonly ScreenshotOverlayBannerWindow _bannerWindow;
     private readonly PeekOriginalController _peekController = new();
     private readonly nint _hwnd;
 
@@ -39,6 +45,7 @@ public sealed partial class ScreenshotTranslationOverlayWindow : Window, IScreen
 
     private bool _isOverlayVisible;
     private bool _isLoading;
+    private bool _isUpdatingExistingLoading;
     private bool _hasTranslatedBackdrop;
     private bool _isPointerInside;
     private bool _isPeekPointerDown;
@@ -56,24 +63,27 @@ public sealed partial class ScreenshotTranslationOverlayWindow : Window, IScreen
         _hwnd = WindowNative.GetWindowHandle(this);
         ConfigureWindowChrome();
 
-        // WinUI Button marks PointerPressed/PointerReleased as Handled=true internally;
-        // attach with handledEventsToo=true so both press-and-hold and click-toggle work reliably.
-        PeekOriginalButton.AddHandler(
-            UIElement.PointerPressedEvent,
-            new PointerEventHandler(PeekOriginalButton_PointerPressed),
-            handledEventsToo: true);
-        PeekOriginalButton.AddHandler(
-            UIElement.PointerReleasedEvent,
-            new PointerEventHandler(PeekOriginalButton_PointerReleased),
-            handledEventsToo: true);
-        PeekOriginalButton.AddHandler(
-            UIElement.PointerCanceledEvent,
-            new PointerEventHandler(PeekOriginalButton_PointerCanceledOrLost),
-            handledEventsToo: true);
-        PeekOriginalButton.AddHandler(
-            UIElement.PointerCaptureLostEvent,
-            new PointerEventHandler(PeekOriginalButton_PointerCanceledOrLost),
-            handledEventsToo: true);
+        _bannerWindow = new ScreenshotOverlayBannerWindow(_windowHelperService);
+        _bannerWindow.PeekPressed += (_, _) =>
+        {
+            TouchPointerInteraction();
+            _isPeekPointerDown = true;
+            _peekController.BeginPress();
+            UpdateVisualState();
+        };
+        _bannerWindow.PeekReleased += (_, _) =>
+        {
+            TouchPointerInteraction();
+            _isPeekPointerDown = false;
+            _peekController.EndPress();
+            UpdateVisualState();
+        };
+        _bannerWindow.CloseRequested += (_, _) =>
+        {
+            TouchPointerInteraction();
+            DismissByUser();
+        };
+        _bannerWindow.PointerActivity += (_, _) => TouchPointerInteraction();
 
         AppWindow.Closing += (_, args) =>
         {
@@ -93,6 +103,25 @@ public sealed partial class ScreenshotTranslationOverlayWindow : Window, IScreen
 
     public nint WindowHandle => _hwnd;
 
+    public IReadOnlyList<nint> WindowHandles
+    {
+        get
+        {
+            var bannerHwnd = _bannerWindow.WindowHandle;
+            if (_hwnd != 0 && bannerHwnd != 0 && bannerHwnd != _hwnd)
+            {
+                return [_hwnd, bannerHwnd];
+            }
+
+            if (_hwnd != 0)
+            {
+                return [_hwnd];
+            }
+
+            return bannerHwnd != 0 ? [bannerHwnd] : Array.Empty<nint>();
+        }
+    }
+
     public bool IsOverlayVisible => !_disposed && _isOverlayVisible && AppWindow.IsVisible;
 
     public bool IsPointerInsideOrInteracting =>
@@ -100,7 +129,43 @@ public sealed partial class ScreenshotTranslationOverlayWindow : Window, IScreen
         (_isPointerInside ||
          _isPeekPointerDown ||
          _peekController.IsSurfacePointerDown ||
+         _bannerWindow.IsPointerInsideOrInteracting ||
          (DateTimeOffset.UtcNow - _lastPointerInteractionUtc).TotalMilliseconds < 450);
+
+    public static ScreenRect CalculateBannerBoundsPx(
+        ScreenRect imageBoundsPx,
+        ScreenRect workAreaPx,
+        double dpiScale,
+        double bannerWidthDips,
+        double bannerHeightDips)
+    {
+        var safeScale = NormalizeDpiScale(dpiScale);
+        var widthPx = Math.Max(1, (int)Math.Ceiling(Math.Max(1.0, bannerWidthDips) * safeScale));
+        var heightPx = Math.Max(1, (int)Math.Ceiling(Math.Max(1.0, bannerHeightDips) * safeScale));
+        var gapPx = Math.Max(1, (int)Math.Round(BannerGapDips * safeScale));
+
+        var maxX = Math.Max(workAreaPx.X, workAreaPx.Right - widthPx);
+        var x = Math.Clamp(imageBoundsPx.Right - widthPx, workAreaPx.X, maxX);
+
+        var aboveY = imageBoundsPx.Y - heightPx - gapPx;
+        var belowY = imageBoundsPx.Bottom + gapPx;
+        int y;
+        if (aboveY >= workAreaPx.Y)
+        {
+            y = aboveY;
+        }
+        else if (belowY + heightPx <= workAreaPx.Bottom)
+        {
+            y = belowY;
+        }
+        else
+        {
+            var maxY = Math.Max(workAreaPx.Y, workAreaPx.Bottom - heightPx);
+            y = Math.Clamp(workAreaPx.Y + gapPx, workAreaPx.Y, maxY);
+        }
+
+        return new ScreenRect(x, y, widthPx, heightPx);
+    }
 
     public static (double WidthDip, double HeightDip) CalculateLogicalSurfaceDipSize(
         int pixelWidth,
@@ -142,6 +207,7 @@ public sealed partial class ScreenshotTranslationOverlayWindow : Window, IScreen
         }
 
         AppAssetHelper.ApplyTheme(this, mode);
+        _bannerWindow.ApplyTheme(mode);
     }
 
     public void ShowLoading(CapturedScreenshot screenshot, bool isUpdatingExisting = false)
@@ -163,11 +229,10 @@ public sealed partial class ScreenshotTranslationOverlayWindow : Window, IScreen
                              _originalBitmap is not null;
         _currentScreenshot = screenshot with { RawBgraBytes = null };
         _isLoading = true;
+        _isUpdatingExistingLoading = isUpdatingExisting;
         _peekController.Reset();
 
         ApplyLogicalSurfaceSize(screenshot.PixelWidth, screenshot.PixelHeight, screenshot.DpiScale);
-        LoadingStatusTextBlock.Text = ResolveLoadingStatusText(isUpdatingExisting);
-        LoadingProgressRing.IsActive = true;
 
         if (!isUpdatingExisting || !sameScreenshot)
         {
@@ -199,9 +264,9 @@ public sealed partial class ScreenshotTranslationOverlayWindow : Window, IScreen
 
         _currentScreenshot = screenshot with { RawBgraBytes = null };
         _isLoading = false;
+        _isUpdatingExistingLoading = false;
         _hasTranslatedBackdrop = true;
         _peekController.Reset();
-        LoadingProgressRing.IsActive = false;
 
         if (_originalBitmap is null ||
             _originalBitmap.PixelWidth != backdrop.PixelWidth ||
@@ -239,16 +304,13 @@ public sealed partial class ScreenshotTranslationOverlayWindow : Window, IScreen
         CancelPendingPngDecode();
 
         _isLoading = false;
+        _isUpdatingExistingLoading = false;
         _hasTranslatedBackdrop = false;
         _isPointerInside = false;
         _isPeekPointerDown = false;
         _peekController.Reset();
 
-        LoadingProgressRing.IsActive = false;
-        LoadingPillBorder.Visibility = Visibility.Collapsed;
-        FloatingToolbarBorder.Opacity = 0;
-        FloatingToolbarBorder.Visibility = Visibility.Collapsed;
-        FloatingToolbarBorder.IsHitTestVisible = false;
+        _bannerWindow.HideBanner();
 
         TranslatedBlocksCanvas.Visibility = Visibility.Collapsed;
         TranslatedBlocksCanvas.Children.Clear();
@@ -277,6 +339,7 @@ public sealed partial class ScreenshotTranslationOverlayWindow : Window, IScreen
         AllowClose = true;
         CancelPendingPngDecode();
 
+        try { _bannerWindow.Dispose(); } catch { }
         try { Close(); } catch { }
     }
 
@@ -390,48 +453,49 @@ public sealed partial class ScreenshotTranslationOverlayWindow : Window, IScreen
             ? Visibility.Visible
             : Visibility.Collapsed;
 
-        LoadingPillBorder.Visibility = _isLoading ? Visibility.Visible : Visibility.Collapsed;
-
-        if (hasTranslated)
+        if (!_isOverlayVisible)
         {
-            var showToolbar = _isPointerInside || _isPeekPointerDown || _peekController.IsSurfacePointerDown;
-            FloatingToolbarBorder.Visibility = Visibility.Visible;
-            FloatingToolbarBorder.Opacity = showToolbar ? 1.0 : 0.0;
-            FloatingToolbarBorder.IsHitTestVisible = showToolbar;
-        }
-        else
-        {
-            FloatingToolbarBorder.Opacity = 0.0;
-            FloatingToolbarBorder.Visibility = Visibility.Collapsed;
-            FloatingToolbarBorder.IsHitTestVisible = false;
-        }
-
-        UpdatePeekButtonHighlight(_peekController.IsPeekingOriginal);
-    }
-
-    private void UpdatePeekButtonHighlight(bool isActive)
-    {
-        if (Content is not FrameworkElement root)
-        {
+            _bannerWindow.HideBanner();
             return;
         }
 
-        if (isActive &&
-            root.Resources.TryGetValue("PopTranslateAccentSubtleBackgroundBrush", out var bgObj) &&
-            bgObj is Brush accentBg)
+        if (_isLoading)
         {
-            PeekOriginalHighlightBorder.Background = accentBg;
+            var bannerWidth = _isUpdatingExistingLoading ? BannerUpdatingWidthDips : BannerLoadingWidthDips;
+            _bannerWindow.ShowLoading(
+                ResolveLoadingStatusText(_isUpdatingExistingLoading),
+                ComputeBannerBoundsForCurrentWindow(bannerWidth));
         }
-        else if (isActive &&
-                 Application.Current.Resources.TryGetValue("PopTranslateAccentSubtleBackgroundBrush", out var appBgObj) &&
-                 appBgObj is Brush appAccentBg)
+        else if (hasTranslated)
         {
-            PeekOriginalHighlightBorder.Background = appAccentBg;
+            _bannerWindow.ShowActions(
+                ComputeBannerBoundsForCurrentWindow(BannerActionsWidthDips),
+                _peekController.IsPeekingOriginal);
         }
         else
         {
-            PeekOriginalHighlightBorder.Background = new SolidColorBrush(Colors.Transparent);
+            _bannerWindow.HideBanner();
         }
+    }
+
+    private ScreenRect ComputeBannerBoundsForCurrentWindow(double bannerWidthDips)
+    {
+        var imageBounds = _currentWindowBoundsPx.Width > 0 && _currentWindowBoundsPx.Height > 0
+            ? _currentWindowBoundsPx
+            : (_currentScreenshot?.CaptureBounds ?? new ScreenRect(0, 0, 1, 1));
+        var centerPoint = new ScreenPoint(
+            imageBounds.X + imageBounds.Width / 2,
+            imageBounds.Y + imageBounds.Height / 2);
+        var monitor = _windowHelperService.GetMonitorAtPoint(centerPoint);
+        var dpiScale = monitor.DpiScale > 0
+            ? monitor.DpiScale
+            : NormalizeDpiScale(_currentScreenshot?.DpiScale ?? 1.0);
+        return CalculateBannerBoundsPx(
+            imageBounds,
+            monitor.WorkArea,
+            dpiScale,
+            bannerWidthDips,
+            BannerHeightDips);
     }
 
     private void EnsureOriginalBitmapLoaded(CapturedScreenshot screenshot)
@@ -568,48 +632,6 @@ public sealed partial class ScreenshotTranslationOverlayWindow : Window, IScreen
         _lastPointerInteractionUtc = DateTimeOffset.UtcNow;
     }
 
-    private void PeekOriginalButton_PointerPressed(object sender, PointerRoutedEventArgs e)
-    {
-        TouchPointerInteraction();
-        var props = e.GetCurrentPoint(PeekOriginalButton).Properties;
-        if (!props.IsLeftButtonPressed)
-        {
-            return;
-        }
-
-        _isPeekPointerDown = true;
-        PeekOriginalButton.CapturePointer(e.Pointer);
-        _peekController.BeginPress();
-        UpdateVisualState();
-    }
-
-    private void PeekOriginalButton_PointerReleased(object sender, PointerRoutedEventArgs e)
-    {
-        TouchPointerInteraction();
-        if (!_isPeekPointerDown)
-        {
-            return;
-        }
-
-        _isPeekPointerDown = false;
-        PeekOriginalButton.ReleasePointerCapture(e.Pointer);
-        _peekController.EndPress();
-        UpdateVisualState();
-    }
-
-    private void PeekOriginalButton_PointerCanceledOrLost(object sender, PointerRoutedEventArgs e)
-    {
-        TouchPointerInteraction();
-        if (!_isPeekPointerDown)
-        {
-            return;
-        }
-
-        _isPeekPointerDown = false;
-        _peekController.EndPress();
-        UpdateVisualState();
-    }
-
     private void CancelPendingPngDecode()
     {
         var previous = _pngDecodeCts;
@@ -617,27 +639,16 @@ public sealed partial class ScreenshotTranslationOverlayWindow : Window, IScreen
         try { previous?.Cancel(); previous?.Dispose(); } catch { }
     }
 
-    private void CloseOverlayButton_Click(object sender, RoutedEventArgs e)
-    {
-        TouchPointerInteraction();
-        DismissByUser();
-    }
-
     private void RootGrid_PointerEntered(object sender, PointerRoutedEventArgs e)
     {
         TouchPointerInteraction();
         _isPointerInside = true;
-        UpdateVisualState();
     }
 
     private void RootGrid_PointerExited(object sender, PointerRoutedEventArgs e)
     {
         TouchPointerInteraction();
         _isPointerInside = false;
-        if (!_peekController.IsSurfacePointerDown && !_isPeekPointerDown)
-        {
-            UpdateVisualState();
-        }
     }
 
     private void RootGrid_PointerPressed(object sender, PointerRoutedEventArgs e)
@@ -692,6 +703,11 @@ public sealed partial class ScreenshotTranslationOverlayWindow : Window, IScreen
                 heightPx,
                 activate: false);
             _currentWindowBoundsPx = new ScreenRect(targetPos.X, targetPos.Y, widthPx, heightPx);
+
+            var bannerWidth = _isLoading
+                ? (_isUpdatingExistingLoading ? BannerUpdatingWidthDips : BannerLoadingWidthDips)
+                : BannerActionsWidthDips;
+            _bannerWindow.MoveTo(ComputeBannerBoundsForCurrentWindow(bannerWidth));
         }
 
         e.Handled = true;

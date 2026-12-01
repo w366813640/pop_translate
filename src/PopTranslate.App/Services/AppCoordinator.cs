@@ -122,7 +122,7 @@ public sealed class AppCoordinator : IDisposable
     private string? _activeOverlayOcrText;
     private Task? _activeOverlayRenderTask;
     private IScreenshotOverlayHost? _subscribedOverlayHost;
-    private bool _overlayWindowRegisteredIgnored;
+    private readonly HashSet<nint> _registeredOverlayIgnoredHandles = [];
 
     private HoverSelectionEventArgs? _pendingHoverSelection;
     private HotkeyConfig? _lastAppliedHotkeys;
@@ -218,7 +218,9 @@ public sealed class AppCoordinator : IDisposable
             ?? _serviceProvider.GetRequiredService<TranslationPopupWindow>();
         _popupWindow.PreWarm(settings);
         _popupWindow.IsCompanionWindowHandle = hwnd =>
-            _screenshotOverlayHost is { WindowHandle: not 0 } host && host.WindowHandle == hwnd;
+            hwnd != 0 &&
+            _screenshotOverlayHost is { } host &&
+            (host.WindowHandle == hwnd || host.WindowHandles.Contains(hwnd));
         _popupWindow.IsCompanionOverlayInteractiveOrFocused = () =>
             _screenshotOverlayHost?.IsPointerInsideOrInteracting == true;
         _popupWindow.SettingsRequested += (_, pageTag) => _ = OpenSettingsAsync(pageTag);
@@ -554,10 +556,17 @@ public sealed class AppCoordinator : IDisposable
 
     private void RegisterOverlayIgnoredWindowIfReady(IScreenshotOverlayHost overlayHost)
     {
-        if (!_overlayWindowRegisteredIgnored && overlayHost.WindowHandle != 0)
+        if (overlayHost.WindowHandle != 0 && _registeredOverlayIgnoredHandles.Add(overlayHost.WindowHandle))
         {
             _selectionHoverMonitor.RegisterIgnoredWindow(overlayHost.WindowHandle);
-            _overlayWindowRegisteredIgnored = true;
+        }
+
+        foreach (var handle in overlayHost.WindowHandles)
+        {
+            if (handle != 0 && _registeredOverlayIgnoredHandles.Add(handle))
+            {
+                _selectionHoverMonitor.RegisterIgnoredWindow(handle);
+            }
         }
     }
 
@@ -2112,11 +2121,15 @@ public sealed class AppCoordinator : IDisposable
         }
 
         DismissScreenshotOverlay();
-        if (_overlayWindowRegisteredIgnored && _screenshotOverlayHost is { WindowHandle: not 0 } registeredOverlay)
+        foreach (var registeredHandle in _registeredOverlayIgnoredHandles)
         {
-            try { _selectionHoverMonitor.UnregisterIgnoredWindow(registeredOverlay.WindowHandle); } catch { }
-            _overlayWindowRegisteredIgnored = false;
+            if (registeredHandle != 0)
+            {
+                try { _selectionHoverMonitor.UnregisterIgnoredWindow(registeredHandle); } catch { }
+            }
         }
+
+        _registeredOverlayIgnoredHandles.Clear();
 
         if (_hoverIconWindow is not null)
         {

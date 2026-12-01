@@ -643,29 +643,30 @@ public sealed class ScreenshotInPlaceOverlayIntegrationTests : IDisposable
         peek.EndSurfacePress();
         Assert.False(peek.IsSurfacePointerDown);
 
-        // 4. XAML Visual Layer Separation, Ultra-Minimal Toolbar ("原文" + "×" only, no Copy button) & Non-Activating Win32 Wiring
+        // 4. XAML Visual Layer Separation, External Banner Window ("原文" + "×" outside image) & Non-Activating Win32 Wiring
         var repoRoot = FindRepoRoot();
         var overlayXaml = await File.ReadAllTextAsync(
             Path.Combine(repoRoot, "src", "PopTranslate.App", "Windows", "ScreenshotTranslationOverlayWindow.xaml"));
+        var bannerXaml = await File.ReadAllTextAsync(
+            Path.Combine(repoRoot, "src", "PopTranslate.App", "Windows", "ScreenshotOverlayBannerWindow.xaml"));
         var overlayCs = await File.ReadAllTextAsync(
             Path.Combine(repoRoot, "src", "PopTranslate.App", "Windows", "ScreenshotTranslationOverlayWindow.xaml.cs"));
 
         var captureRootStart = overlayXaml.IndexOf("x:Name=\"CompositeCaptureRoot\"", StringComparison.Ordinal);
-        var loadingPillIndex = overlayXaml.IndexOf("x:Name=\"LoadingPillBorder\"", StringComparison.Ordinal);
-        var floatingToolbarIndex = overlayXaml.IndexOf("x:Name=\"FloatingToolbarBorder\"", StringComparison.Ordinal);
-
         Assert.True(captureRootStart > 0);
-        Assert.True(loadingPillIndex > captureRootStart, "Loading pill must be declared outside CompositeCaptureRoot.");
-        Assert.True(floatingToolbarIndex > captureRootStart, "Floating micro-toolbar must be declared outside CompositeCaptureRoot.");
         Assert.Contains("x:Name=\"BackdropImage\"", overlayXaml, StringComparison.Ordinal);
         Assert.Contains("x:Name=\"TranslatedBlocksCanvas\"", overlayXaml, StringComparison.Ordinal);
         Assert.Contains("PointerCanceled=\"RootGrid_PointerCanceled\"", overlayXaml, StringComparison.Ordinal);
-        Assert.Contains("x:Name=\"PeekOriginalButton\"", overlayXaml, StringComparison.Ordinal);
-        Assert.Contains("Text=\"原文\"", overlayXaml, StringComparison.Ordinal);
-        Assert.Contains("x:Name=\"CloseOverlayButton\"", overlayXaml, StringComparison.Ordinal);
-        Assert.DoesNotContain("CopyTranslatedImageButton", overlayXaml, StringComparison.Ordinal);
-        Assert.DoesNotContain("CopyImageLabel", overlayXaml, StringComparison.Ordinal);
-        Assert.DoesNotContain("复制译图", overlayXaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("FloatingToolbarBorder", overlayXaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("LoadingPillBorder", overlayXaml, StringComparison.Ordinal);
+
+        Assert.Contains("x:Name=\"LoadingStatusTextBlock\"", bannerXaml, StringComparison.Ordinal);
+        Assert.Contains("x:Name=\"PeekOriginalButton\"", bannerXaml, StringComparison.Ordinal);
+        Assert.Contains("Text=\"原文\"", bannerXaml, StringComparison.Ordinal);
+        Assert.Contains("x:Name=\"CloseOverlayButton\"", bannerXaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("CopyTranslatedImageButton", bannerXaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("CopyImageLabel", bannerXaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("复制译图", bannerXaml, StringComparison.Ordinal);
 
         Assert.Contains("ConfigureNoActivateOverlayWindow(", overlayCs, StringComparison.Ordinal);
         Assert.Contains("SetWindowTopMost(", overlayCs, StringComparison.Ordinal);
@@ -678,8 +679,9 @@ public sealed class ScreenshotInPlaceOverlayIntegrationTests : IDisposable
         // Cross-DPI Viewbox surface, drag start size capture, peek-hold guard, ArrayPool LOH hygiene & UI thread marshalling
         var viewboxIndex = overlayXaml.IndexOf("<Viewbox", StringComparison.Ordinal);
         var logicalSurfaceIndex = overlayXaml.IndexOf("x:Name=\"OverlayLogicalSurface\"", StringComparison.Ordinal);
-        Assert.True(viewboxIndex > captureRootStart && viewboxIndex < loadingPillIndex);
-        Assert.True(logicalSurfaceIndex > viewboxIndex && logicalSurfaceIndex < loadingPillIndex);
+        var frameBorderIndex = overlayXaml.IndexOf("x:Name=\"OverlayFrameBorder\"", StringComparison.Ordinal);
+        Assert.True(viewboxIndex > captureRootStart && viewboxIndex < frameBorderIndex);
+        Assert.True(logicalSurfaceIndex > viewboxIndex && logicalSurfaceIndex < frameBorderIndex);
 
         Assert.Contains("_dragStartWindowSizePx", overlayCs, StringComparison.Ordinal);
         Assert.Contains("_isPeekPointerDown", overlayCs, StringComparison.Ordinal);

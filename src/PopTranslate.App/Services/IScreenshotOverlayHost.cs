@@ -9,6 +9,8 @@ public interface IScreenshotOverlayHost
 
     nint WindowHandle { get; }
 
+    IReadOnlyList<nint> WindowHandles => WindowHandle != 0 ? [WindowHandle] : Array.Empty<nint>();
+
     bool IsOverlayVisible { get; }
 
     bool IsPointerInsideOrInteracting { get; }

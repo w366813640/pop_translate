@@ -16,7 +16,7 @@
         PointerCanceled="RootGrid_PointerCanceled"
         PreviewKeyDown="RootGrid_PreviewKeyDown">
 
-        <!-- Pure image + translated blocks capture surface (copied images include ONLY this Grid!) -->
+        <!-- Pure image + translated blocks capture surface (zero overlapping chrome on image) -->
         <Grid
             x:Name="CompositeCaptureRoot"
             HorizontalAlignment="Stretch"
@@ -42,106 +42,11 @@
             </Viewbox>
         </Grid>
 
-        <!-- Subtle 1px accent frame border (outside CompositeCaptureRoot so copied images exclude UI chrome) -->
+        <!-- Subtle 1px accent frame border -->
         <Border
             x:Name="OverlayFrameBorder"
             BorderThickness="1"
             BorderBrush="{ThemeResource PopTranslateAccentSubtleBorderBrush}"
             IsHitTestVisible="False" />
-
-        <!-- Compact Loading / Re-Translating Status Pill -->
-        <Border
-            x:Name="LoadingPillBorder"
-            HorizontalAlignment="Right"
-            VerticalAlignment="Top"
-            Margin="6"
-            Padding="9,5"
-            CornerRadius="6"
-            BorderThickness="1"
-            BorderBrush="{ThemeResource SurfaceStrokeColorFlyoutBrush}"
-            Background="{ThemeResource SolidBackgroundFillColorBaseBrush}"
-            Opacity="0.94"
-            IsHitTestVisible="False"
-            Visibility="Collapsed">
-            <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                <ProgressRing
-                    x:Name="LoadingProgressRing"
-                    Width="12"
-                    Height="12"
-                    VerticalAlignment="Center"
-                    IsActive="False" />
-                <TextBlock
-                    x:Name="LoadingStatusTextBlock"
-                    FontSize="11.5"
-                    FontWeight="SemiBold"
-                    VerticalAlignment="Center"
-                    Foreground="{ThemeResource TextFillColorPrimaryBrush}"
-                    Text="识别翻译中..." />
-            </StackPanel>
-        </Border>
-
-        <!-- Hover Floating Micro-Toolbar (Fades in on PointerEntered, fades out on PointerExited) -->
-        <Border
-            x:Name="FloatingToolbarBorder"
-            HorizontalAlignment="Right"
-            VerticalAlignment="Top"
-            Margin="6"
-            Padding="3,2"
-            CornerRadius="7"
-            BorderThickness="1"
-            BorderBrush="{ThemeResource SurfaceStrokeColorFlyoutBrush}"
-            Background="{ThemeResource SolidBackgroundFillColorBaseBrush}"
-            Opacity="0"
-            Visibility="Collapsed">
-            <Border.OpacityTransition>
-                <ScalarTransition Duration="0:0:0.14" />
-            </Border.OpacityTransition>
-
-            <StackPanel Orientation="Horizontal" Spacing="2" VerticalAlignment="Center">
-                <!-- 1) 原文 (Momentary Press-and-Hold Peek) -->
-                <Button
-                    x:Name="PeekOriginalButton"
-                    Style="{StaticResource PopTranslateMicroChipButtonStyle}"
-                    Height="24"
-                    Padding="6,0"
-                    AutomationProperties.Name="原文"
-                    ToolTipService.ToolTip="按住对比原图">
-                    <Border
-                        x:Name="PeekOriginalHighlightBorder"
-                        CornerRadius="4"
-                        Padding="4,1"
-                        Background="Transparent">
-                        <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
-                            <FontIcon
-                                x:Name="PeekOriginalIcon"
-                                FontSize="11"
-                                Glyph="&#xE7B3;"
-                                Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                            <TextBlock
-                                x:Name="PeekOriginalLabel"
-                                FontSize="11"
-                                VerticalAlignment="Center"
-                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                Text="原文" />
-                        </StackPanel>
-                    </Border>
-                </Button>
-
-                <!-- 2) 关闭贴图 (×) -->
-                <Button
-                    x:Name="CloseOverlayButton"
-                    Style="{StaticResource PopTranslateMicroIconButtonStyle}"
-                    Width="24"
-                    Height="24"
-                    Click="CloseOverlayButton_Click"
-                    AutomationProperties.Name="关闭贴图"
-                    ToolTipService.ToolTip="关闭贴图">
-                    <FontIcon
-                        FontSize="10.5"
-                        Glyph="&#xE8BB;"
-                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                </Button>
-            </StackPanel>
-        </Border>
     </Grid>
 </Window>
