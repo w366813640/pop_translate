@@ -568,6 +568,13 @@ public sealed class ScreenshotInPlaceOverlayIntegrationTests : IDisposable
         Assert.NotNull(hostDescriptor.ImplementationFactory);
 
         // 2. Pure DPI Layout & Loading Text Helpers
+        var (surfaceWidthDip, surfaceHeightDip) = ScreenshotTranslationOverlayWindow.CalculateLogicalSurfaceDipSize(
+            pixelWidth: 300,
+            pixelHeight: 150,
+            screenshotDpiScale: 1.5);
+        Assert.Equal(200.0, surfaceWidthDip, 3);
+        Assert.Equal(100.0, surfaceHeightDip, 3);
+
         var (leftDip, topDip, widthDip, heightDip) = ScreenshotTranslationOverlayWindow.CalculateBlockDipBounds(
             new ScreenRect(150, 90, 300, 60),
             dpiScale: 1.5);
@@ -626,6 +633,90 @@ public sealed class ScreenshotInPlaceOverlayIntegrationTests : IDisposable
         Assert.Contains("RenderTargetBitmap", overlayCs, StringComparison.Ordinal);
         Assert.Contains("BitmapEncoder.PngEncoderId", overlayCs, StringComparison.Ordinal);
         Assert.Contains("ToolTipService.SetToolTip(", overlayCs, StringComparison.Ordinal);
+
+        // Cross-DPI Viewbox surface, drag start size capture, peek-hold guard, ArrayPool LOH hygiene & UI thread marshalling
+        var viewboxIndex = overlayXaml.IndexOf("<Viewbox", StringComparison.Ordinal);
+        var logicalSurfaceIndex = overlayXaml.IndexOf("x:Name=\"OverlayLogicalSurface\"", StringComparison.Ordinal);
+        Assert.True(viewboxIndex > captureRootStart && viewboxIndex < loadingPillIndex);
+        Assert.True(logicalSurfaceIndex > viewboxIndex && logicalSurfaceIndex < loadingPillIndex);
+
+        Assert.Contains("_dragStartWindowSizePx", overlayCs, StringComparison.Ordinal);
+        Assert.Contains("_isPeekPointerDown", overlayCs, StringComparison.Ordinal);
+        Assert.Contains("ArrayPool<byte>.Shared.Rent(", overlayCs, StringComparison.Ordinal);
+        Assert.DoesNotContain("_currentBackdrop", overlayCs, StringComparison.Ordinal);
+        Assert.Contains("DispatcherQueue.HasThreadAccess", overlayCs, StringComparison.Ordinal);
+
+        // 5. Release staging script stops running portable PopTranslate.App before replacing runtime/
+        var publishScript = await File.ReadAllTextAsync(
+            Path.Combine(repoRoot, "scripts", "publish-release.ps1"));
+        Assert.Contains("Stop-Process", publishScript, StringComparison.Ordinal);
+        Assert.Contains("PopTranslate.App", publishScript, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task UserDismissOverlay_LazyHwndStripsRawBgraKeepsPopupOpenAndDoesNotResurrectOnLanguageChange()
+    {
+        using var harness = await CreateHarnessAsync(
+            configureOverlayHost: host =>
+            {
+                host.WindowHandle = 0;
+                host.LazyHwndOnShowLoading = 0x7270;
+            });
+
+        var screenshot = await CreateSolidBgraScreenshotAsync(
+            width: 300,
+            height: 140,
+            bgR: 248,
+            bgG: 249,
+            bgB: 251,
+            captureBounds: new ScreenRect(200, 160, 300, 140),
+            dpiScale: 1.5);
+        Assert.NotNull(screenshot.RawBgraBytes);
+
+        harness.CaptureService.NextScreenshot = screenshot;
+        harness.WindowsOcrProvider.Handler = (_, _, _) => Task.FromResult(new OcrResult(
+            IsSuccess: true,
+            Text: "Dismissable overlay text",
+            DetectedLanguage: LanguageCode.English,
+            ProviderKind: OcrProviderKind.WindowsNative,
+            ErrorMessage: null,
+            Elapsed: TimeSpan.FromMilliseconds(6),
+            Regions: [new OcrTextRegion("Dismissable overlay text", new ScreenRect(20, 24, 220, 34))]));
+
+        harness.TranslationProvider.Handler = (req, _, _) => Task.FromResult(new TranslationResult(
+            ProviderInstanceId: "test-llm",
+            ProviderDisplayName: "Test LLM",
+            ProviderKind: ProviderKind.OpenAiCompatible,
+            TranslatedText: req.TargetLanguage == LanguageCode.Japanese ? "日本語訳" : "可关闭贴图译文",
+            DetectedSourceLanguage: LanguageCode.English,
+            TargetLanguage: req.TargetLanguage,
+            IsSuccess: true,
+            ErrorMessage: null,
+            Elapsed: TimeSpan.FromMilliseconds(5)));
+
+        await harness.Coordinator.TriggerScreenshotTranslationAsync(forceSilentCopyOnly: false);
+        await harness.OverlayHost.WaitForTranslatedCountAsync(expectedCount: 1, TimeSpan.FromSeconds(3));
+
+        // 1. Lazy HWND created during ShowLoading must be registered in HoverMonitor.IgnoredWindows
+        Assert.Contains((nint)0x7270, harness.HoverMonitor.IgnoredWindows);
+
+        // 2. RawBgraBytes must be stripped once initial backdrop render completes so LOH pixel buffers are freed
+        var translatedCall = Assert.Single(harness.OverlayHost.ShowTranslatedCalls);
+        Assert.Null(translatedCall.Screenshot.RawBgraBytes);
+
+        // 3. User clicks '×' / presses Esc on overlay -> overlay hides, popup stays open, session is cleared so language switch does NOT resurrect overlay!
+        harness.OverlayHost.SimulateUserDismiss();
+        Assert.False(harness.OverlayHost.IsOverlayVisible);
+        Assert.True(harness.PopupHost.IsPopupVisible);
+
+        harness.PopupViewModel.SelectedTargetLanguage =
+            harness.PopupViewModel.TargetLanguageOptions.First(x => x.Code == LanguageCode.Japanese);
+        await Task.Delay(120);
+
+        Assert.False(harness.OverlayHost.IsOverlayVisible);
+        Assert.Single(harness.OverlayHost.ShowLoadingCalls);
+        Assert.Single(harness.OverlayHost.ShowTranslatedCalls);
+        Assert.Equal("日本語訳", harness.PopupViewModel.ServiceCards.Single().TranslatedText);
     }
 
     private static string FindRepoRoot()
@@ -644,7 +735,9 @@ public sealed class ScreenshotInPlaceOverlayIntegrationTests : IDisposable
         throw new InvalidOperationException("Unable to locate PopTranslate.sln.");
     }
 
-    private async Task<OverlayTestHarness> CreateHarnessAsync(Action<AppSettings>? configureSettings = null)
+    private async Task<OverlayTestHarness> CreateHarnessAsync(
+        Action<AppSettings>? configureSettings = null,
+        Action<RecordingScreenshotOverlayHost>? configureOverlayHost = null)
     {
         var protector = new DpapiSecretProtector();
         var store = new JsonSettingsStore(protector, _settingsPath);
@@ -683,6 +776,7 @@ public sealed class ScreenshotInPlaceOverlayIntegrationTests : IDisposable
         var hoverMonitor = new RecordingSelectionHoverMonitor();
         var popupHost = new RecordingTranslationPopupHost();
         var overlayHost = new RecordingScreenshotOverlayHost();
+        configureOverlayHost?.Invoke(overlayHost);
         var windowsOcr = new ControllableOcrProvider(OcrProviderKind.WindowsNative, "Windows Native OCR");
         var visionOcr = new ControllableOcrProvider(OcrProviderKind.VisionLlm, "Vision LLM OCR");
         var translationProvider = new ControllableTranslationProvider();
@@ -801,7 +895,11 @@ public sealed class ScreenshotInPlaceOverlayIntegrationTests : IDisposable
         private readonly List<(CapturedScreenshot Screenshot, ProcessedOverlayBackdrop Backdrop)> _showTranslatedCalls = [];
         private TaskCompletionSource _translatedSignal = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+        public event EventHandler? OverlayDismissed;
+
         public nint WindowHandle { get; set; } = 0x5150;
+
+        public nint LazyHwndOnShowLoading { get; set; }
 
         public bool IsOverlayVisible { get; private set; }
 
@@ -827,6 +925,11 @@ public sealed class ScreenshotInPlaceOverlayIntegrationTests : IDisposable
         {
             lock (_lock)
             {
+                if (WindowHandle == 0 && LazyHwndOnShowLoading != 0)
+                {
+                    WindowHandle = LazyHwndOnShowLoading;
+                }
+
                 IsOverlayVisible = true;
                 _showLoadingCalls.Add((screenshot, isUpdatingExisting));
             }
@@ -849,6 +952,12 @@ public sealed class ScreenshotInPlaceOverlayIntegrationTests : IDisposable
                 IsOverlayVisible = false;
                 HideCount++;
             }
+        }
+
+        public void SimulateUserDismiss()
+        {
+            HideOverlay();
+            OverlayDismissed?.Invoke(this, EventArgs.Empty);
         }
 
         public async Task WaitForTranslatedCountAsync(int expectedCount, TimeSpan timeout)

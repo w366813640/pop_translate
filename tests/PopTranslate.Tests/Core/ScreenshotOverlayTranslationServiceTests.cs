@@ -1,8 +1,15 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using PopTranslate.Core.Configuration;
 using PopTranslate.Core.Contracts;
 using PopTranslate.Core.DependencyInjection;
 using PopTranslate.Core.Models;
 using PopTranslate.Core.Ocr;
+using PopTranslate.Core.Translation;
 using Xunit;
 
 namespace PopTranslate.Tests.Core;
@@ -221,6 +228,128 @@ public sealed class ScreenshotOverlayTranslationServiceTests
         services.AddPopTranslateCore();
         using var sp = services.BuildServiceProvider();
         Assert.IsType<ScreenshotOverlayTranslationService>(sp.GetRequiredService<IScreenshotOverlayTranslationService>());
+    }
+
+    [Fact]
+    public async Task TranslateBlocksAsync_WithOpenAiProvider_SuppressesSingleWordDictionaryKeepsGlossaryAndInstructsMarkerPreservation()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"PopTranslate_OverlayPrompt_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var observedSystemPrompts = new List<string>();
+            var handler = new PromptInspectingHttpHandler(async (req, ct) =>
+            {
+                var body = await req.Content!.ReadAsStringAsync(ct);
+                using var doc = JsonDocument.Parse(body);
+                var sysPrompt = doc.RootElement
+                    .GetProperty("messages")[0]
+                    .GetProperty("content")
+                    .GetString() ?? string.Empty;
+                lock (observedSystemPrompts)
+                {
+                    observedSystemPrompts.Add(sysPrompt);
+                }
+
+                var isBatch = body.Contains("[[#0]]", StringComparison.Ordinal);
+                var reply = isBatch ? "[[#0]]\n常规设置\n[[#1]]\n保存更改" : "偏好设置";
+                var sse = $"data: {JsonSerializer.Serialize(new { choices = new[] { new { delta = new { content = reply } } } })}\n\ndata: [DONE]\n\n";
+                var resp = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(sse, Encoding.UTF8),
+                };
+                resp.Content.Headers.ContentType = new MediaTypeHeaderValue("text/event-stream");
+                return resp;
+            });
+
+            var services = new ServiceCollection();
+            services.AddPopTranslateCore();
+            services.Replace(ServiceDescriptor.Singleton<ISettingsStore>(sp =>
+                new JsonSettingsStore(sp.GetRequiredService<ISecretProtector>(), Path.Combine(tempDir, "settings.json"))));
+            services.Replace(ServiceDescriptor.Singleton<IProxyHttpClientFactory>(new StubHttpClientFactory(handler)));
+
+            using var sp = services.BuildServiceProvider();
+            var store = sp.GetRequiredService<ISettingsStore>();
+            var protector = sp.GetRequiredService<ISecretProtector>();
+            var settings = AppSettings.CreateDefault();
+            settings.EnableSingleWordDictionary = true;
+            settings.Glossary = [new GlossaryEntry { SourceTerm = "Settings", TargetTerm = "偏好设置" }];
+            settings.Providers =
+            [
+                new ProviderInstanceConfig
+                {
+                    Id = "openai-overlay",
+                    DisplayName = "OpenAI Overlay",
+                    Kind = ProviderKind.OpenAiCompatible,
+                    Role = ProviderRole.Translate,
+                    Enabled = true,
+                    SortOrder = 0,
+                    BaseUrl = "https://mock-openai.local/v1",
+                    Model = "gpt-4o-mini",
+                    EncryptedApiKey = protector.Protect("sk-overlay"),
+                },
+            ];
+            await store.SaveAsync(settings);
+
+            var overlayService = sp.GetRequiredService<IScreenshotOverlayTranslationService>();
+
+            // 1. Single-word UI button ("Settings") on overlay MUST NOT trigger dictionary phonetics/examples prompt,
+            //    while STILL applying user terminology glossary!
+            var singleResult = await overlayService.TranslateBlocksAsync(
+                [new OcrTextRegion("Settings", new ScreenRect(10, 10, 80, 24))],
+                fallbackFullText: null,
+                imagePixelBounds: new ScreenRect(0, 0, 200, 60),
+                sourceLanguage: LanguageCode.English,
+                targetLanguage: LanguageCode.ChineseSimplified);
+
+            Assert.True(singleResult.IsSuccess);
+            Assert.Equal("偏好设置", singleResult.Blocks.Single().TranslatedText);
+            var singlePrompt = Assert.Single(observedSystemPrompts);
+            Assert.DoesNotContain("bilingual dictionary", singlePrompt, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("IPA", singlePrompt, StringComparison.Ordinal);
+            Assert.Contains("Settings => 偏好设置", singlePrompt, StringComparison.Ordinal);
+            Assert.DoesNotContain("[[#0]]", singlePrompt, StringComparison.Ordinal);
+
+            observedSystemPrompts.Clear();
+
+            // 2. Multi-block [[#0]] request MUST instruct the LLM to preserve [[#N]] markers verbatim!
+            var multiResult = await overlayService.TranslateBlocksAsync(
+                [
+                    new OcrTextRegion("General Settings", new ScreenRect(10, 10, 120, 24)),
+                    new OcrTextRegion("Save Changes", new ScreenRect(10, 50, 110, 24)),
+                ],
+                fallbackFullText: null,
+                imagePixelBounds: new ScreenRect(0, 0, 200, 90),
+                sourceLanguage: LanguageCode.English,
+                targetLanguage: LanguageCode.ChineseSimplified);
+
+            Assert.True(multiResult.IsSuccess);
+            var multiPrompt = Assert.Single(observedSystemPrompts);
+            Assert.Contains("[[#0]]", multiPrompt, StringComparison.Ordinal);
+            Assert.Contains("[[#N]]", multiPrompt, StringComparison.Ordinal);
+            Assert.Contains("Settings => 偏好设置", multiPrompt, StringComparison.Ordinal);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    private sealed class PromptInspectingHttpHandler(
+        Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> responder) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            responder(request, cancellationToken);
+    }
+
+    private sealed class StubHttpClientFactory(HttpMessageHandler handler) : IProxyHttpClientFactory
+    {
+        public HttpClient CreateClient(ProxyConfig? proxyOverride = null, TimeSpan? timeout = null) =>
+            new(handler, disposeHandler: false) { Timeout = timeout ?? TimeSpan.FromSeconds(30) };
+
+        public HttpMessageHandler CreateHandler(ProxyConfig proxyConfig) => handler;
+
+        public void InvalidateProxyCache() { }
     }
 
     private sealed class RecordingTranslationOrchestrator(

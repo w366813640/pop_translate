@@ -189,10 +189,12 @@ public sealed class OpenAiCompatibleTranslationProvider : ITranslationProvider, 
                                   StringComparison.Ordinal);
 
         var enableDictionary = settings?.EnableSingleWordDictionary ?? true;
+        var overlayMode = OpenAiStreamHelper.OverlayTranslationMode.Value;
         string basePrompt;
 
         if (isDefaultPrompt &&
             enableDictionary &&
+            overlayMode == OverlayTranslationPromptMode.None &&
             !OpenAiStreamHelper.SuppressDictionaryAndGlossary.Value &&
             WordLookupClassifier.IsDictionaryLookupCandidate(request.Text))
         {
@@ -218,9 +220,16 @@ public sealed class OpenAiCompatibleTranslationProvider : ITranslationProvider, 
                 .Replace("{target}", targetName, StringComparison.OrdinalIgnoreCase);
         }
 
-        return OpenAiStreamHelper.AppendLiteralGuardAndGlossary(
+        var resolved = OpenAiStreamHelper.AppendLiteralGuardAndGlossary(
             basePrompt,
             request.Text,
             settings?.Glossary);
+
+        if (overlayMode == OverlayTranslationPromptMode.MultiBlockMarkers)
+        {
+            return $"{resolved}\n{OpenAiStreamHelper.MultiBlockOverlayMarkerGuard}";
+        }
+
+        return resolved;
     }
 }

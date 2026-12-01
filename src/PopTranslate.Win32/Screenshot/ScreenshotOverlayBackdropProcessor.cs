@@ -33,9 +33,9 @@ public static class ScreenshotOverlayBackdropProcessor
     private const double LightBackgroundLuminanceThreshold = 0.45;
     private const double MinReadableFontSizeDips = 10.5;
     private const double MaxFontSizeDips = 96.0;
-    private const double SingleLineFontHeightRatio = 0.78;
-    private const double MultiLineHeightFactor = 1.28;
-    private const double FirstLineHeightFactor = 1.22;
+    private const double SingleLineFontHeightRatio = 0.74;
+    private const double MultiLineHeightFactor = 1.34;
+    private const double FirstLineHeightFactor = 1.34;
     private const double HorizontalBoxPaddingDips = 4.0;
     private const int NeighborMaskSafetyGapPx = 2;
     private const int BlurPaddingPx = 3;
@@ -472,7 +472,7 @@ public static class ScreenshotOverlayBackdropProcessor
 
         var wrappedLines = EstimateWrappedLineCount(text, maxLineEm);
         var requiredHeightDips = wrappedLines <= 1
-            ? fontSizeDips * 1.05
+            ? fontSizeDips * 1.33
             : fontSizeDips * (FirstLineHeightFactor + (wrappedLines - 1) * MultiLineHeightFactor);
         return requiredHeightDips <= boxHeightDips + 0.25;
     }

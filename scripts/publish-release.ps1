@@ -52,12 +52,60 @@ Get-ChildItem -Path $TargetDir -Directory -ErrorAction SilentlyContinue | ForEac
 
 # 3. Assemble clean Release distribution at <RepoRoot>/release/PopTranslate-win-x64/
 # IMPORTANT: Only replace runtime/ and root binaries/docs — NEVER delete portable markers or data/ user config!
-$distRoot = Join-Path $RepoRoot "release\PopTranslate-win-x64"
+$distRoot = [System.IO.Path]::GetFullPath((Join-Path $RepoRoot "release\PopTranslate-win-x64"))
 $distRuntime = Join-Path $distRoot "runtime"
+
+# Stop any running portable PopTranslate / PopTranslate.App processes rooted inside $distRoot so locked DLLs/EXEs are released
+$normalizedDistPrefix = $distRoot.TrimEnd('\', '/') + "\"
+$procIdsToStop = [System.Collections.Generic.HashSet[int]]::new()
+
+Get-Process -Name "PopTranslate", "PopTranslate.App" -ErrorAction SilentlyContinue | ForEach-Object {
+    try {
+        $procPath = $_.Path
+        if (-not [string]::IsNullOrWhiteSpace($procPath) -and
+            ([System.IO.Path]::GetFullPath($procPath)).StartsWith($normalizedDistPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+            [void]$procIdsToStop.Add($_.Id)
+        }
+    }
+    catch { }
+}
+
+try {
+    Get-CimInstance Win32_Process -Filter "Name='PopTranslate.App.exe' OR Name='PopTranslate.exe'" -ErrorAction SilentlyContinue | ForEach-Object {
+        if (-not [string]::IsNullOrWhiteSpace($_.ExecutablePath) -and
+            ([System.IO.Path]::GetFullPath($_.ExecutablePath)).StartsWith($normalizedDistPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+            [void]$procIdsToStop.Add([int]$_.ProcessId)
+        }
+    }
+}
+catch { }
+
+if ($procIdsToStop.Count -gt 0) {
+    foreach ($pidToStop in $procIdsToStop) {
+        try {
+            $proc = Get-Process -Id $pidToStop -ErrorAction SilentlyContinue
+            if ($proc) {
+                Stop-Process -Id $pidToStop -Force -ErrorAction SilentlyContinue
+                $proc.WaitForExit(3000) | Out-Null
+            }
+        }
+        catch { }
+    }
+    Start-Sleep -Milliseconds 300
+}
 
 New-Item -ItemType Directory -Path $distRoot -Force | Out-Null
 if (Test-Path $distRuntime) {
-    Remove-Item -LiteralPath $distRuntime -Recurse -Force
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        try {
+            Remove-Item -LiteralPath $distRuntime -Recurse -Force -ErrorAction Stop
+            break
+        }
+        catch {
+            if ($attempt -eq 5) { throw }
+            Start-Sleep -Milliseconds 300
+        }
+    }
 }
 New-Item -ItemType Directory -Path $distRuntime -Force | Out-Null
 

@@ -5,6 +5,8 @@ namespace PopTranslate.App.Services;
 
 public interface IScreenshotOverlayHost
 {
+    event EventHandler? OverlayDismissed;
+
     nint WindowHandle { get; }
 
     bool IsOverlayVisible { get; }

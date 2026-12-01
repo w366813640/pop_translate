@@ -330,6 +330,49 @@ public sealed class ScreenshotOverlayBackdropProcessorTests
             $"Expected intermediate shrunk font size in (12.0, 20.5), got {layout.OptimalFontSizeDips:F2}.");
     }
 
+    [Fact]
+    public void Process_DirectWriteLineHeightBudget_ReservesAtLeast1Point32xPerLineWithoutDescenderClipping()
+    {
+        var bgra = CreateSolidBgra(320, 180, r: 250, g: 250, b: 252);
+
+        // 1. Single-line 32 DIP box: OptimalFontSizeDips * 1.33 must fit inside 32 DIPs so DirectWrite descenders never clip.
+        var singleBox = new ScreenRect(20, 20, 220, 32);
+        var singleResult = ScreenshotOverlayBackdropProcessor.Process(
+            bgra,
+            320,
+            180,
+            dpiScale: 1.0,
+            blocks: [new OverlayBlockInput(singleBox, "Typography", "排版测试")]);
+
+        var singleLayout = Assert.Single(singleResult.Blocks);
+        Assert.False(singleLayout.IsTruncated);
+        Assert.True(
+            singleLayout.OptimalFontSizeDips * 1.33 <= (singleLayout.MaskPixelBounds.Height / 1.0) + 0.25,
+            $"Single-line font {singleLayout.OptimalFontSizeDips:F2} * 1.33 exceeds box height {singleLayout.MaskPixelBounds.Height}.");
+
+        // 2. Multi-line 3-line 48 DIP box (72px at 1.5x DPI): 3 lines * 1.32 * OptimalFontSizeDips must fit inside MaskPixelBounds height.
+        var multiBox = new ScreenRect(20, 70, 240, 72);
+        var multiResult = ScreenshotOverlayBackdropProcessor.Process(
+            bgra,
+            320,
+            180,
+            dpiScale: 1.5,
+            blocks:
+            [
+                new OverlayBlockInput(
+                    multiBox,
+                    "Line one text\nLine two text\nLine three text",
+                    "第一行译文\n第二行译文\n第三行译文"),
+            ]);
+
+        var multiLayout = Assert.Single(multiResult.Blocks);
+        Assert.False(multiLayout.IsTruncated);
+        var maskHeightDips = multiLayout.MaskPixelBounds.Height / 1.5;
+        Assert.True(
+            3.0 * multiLayout.OptimalFontSizeDips * 1.32 <= maskHeightDips + 0.25,
+            $"3-line font {multiLayout.OptimalFontSizeDips:F2} * 3 * 1.32 exceeds mask height {maskHeightDips:F2} DIPs.");
+    }
+
     private static void AssertInImageBounds(ScreenRect rect, int width, int height)
     {
         Assert.True(rect.X >= 0 && rect.Y >= 0, $"Rect origin out of bounds: {rect}");

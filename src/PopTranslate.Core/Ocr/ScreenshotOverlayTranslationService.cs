@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using PopTranslate.Core.Contracts;
 using PopTranslate.Core.Models;
+using PopTranslate.Core.Translation;
 
 namespace PopTranslate.Core.Ocr;
 
@@ -51,14 +52,24 @@ public sealed partial class ScreenshotOverlayTranslationService : IScreenshotOve
         if (groupedBlocks.Count == 1)
         {
             var single = groupedBlocks[0];
-            var singleResult = await _translationOrchestrator.TranslateFirstAvailableAsync(
-                new TranslationRequest(
-                    Text: single.Text,
-                    SourceLanguage: sourceLanguage,
-                    TargetLanguage: targetLanguage,
-                    ApplyTextPreprocessing: false,
-                    IsFromOcr: true),
-                cancellationToken).ConfigureAwait(false);
+            var prevOverlayMode = OpenAiStreamHelper.OverlayTranslationMode.Value;
+            OpenAiStreamHelper.OverlayTranslationMode.Value = OverlayTranslationPromptMode.SingleBlock;
+            TranslationResult singleResult;
+            try
+            {
+                singleResult = await _translationOrchestrator.TranslateFirstAvailableAsync(
+                    new TranslationRequest(
+                        Text: single.Text,
+                        SourceLanguage: sourceLanguage,
+                        TargetLanguage: targetLanguage,
+                        ApplyTextPreprocessing: false,
+                        IsFromOcr: true),
+                    cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                OpenAiStreamHelper.OverlayTranslationMode.Value = prevOverlayMode;
+            }
 
             if (!singleResult.IsSuccess || string.IsNullOrWhiteSpace(singleResult.TranslatedText))
             {
@@ -86,14 +97,24 @@ public sealed partial class ScreenshotOverlayTranslationService : IScreenshotOve
         }
 
         var packedPayload = PackBatchBlocks(groupedBlocks);
-        var batchResult = await _translationOrchestrator.TranslateFirstAvailableAsync(
-            new TranslationRequest(
-                Text: packedPayload,
-                SourceLanguage: sourceLanguage,
-                TargetLanguage: targetLanguage,
-                ApplyTextPreprocessing: false,
-                IsFromOcr: true),
-            cancellationToken).ConfigureAwait(false);
+        var prevBatchOverlayMode = OpenAiStreamHelper.OverlayTranslationMode.Value;
+        OpenAiStreamHelper.OverlayTranslationMode.Value = OverlayTranslationPromptMode.MultiBlockMarkers;
+        TranslationResult batchResult;
+        try
+        {
+            batchResult = await _translationOrchestrator.TranslateFirstAvailableAsync(
+                new TranslationRequest(
+                    Text: packedPayload,
+                    SourceLanguage: sourceLanguage,
+                    TargetLanguage: targetLanguage,
+                    ApplyTextPreprocessing: false,
+                    IsFromOcr: true),
+                cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            OpenAiStreamHelper.OverlayTranslationMode.Value = prevBatchOverlayMode;
+        }
 
         if (!batchResult.IsSuccess || string.IsNullOrWhiteSpace(batchResult.TranslatedText))
         {

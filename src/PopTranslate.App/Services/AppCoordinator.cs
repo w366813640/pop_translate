@@ -119,6 +119,7 @@ public sealed class AppCoordinator : IDisposable
     private CapturedScreenshot? _activeOverlayScreenshot;
     private IReadOnlyList<OcrTextRegion>? _activeOverlayRegions;
     private string? _activeOverlayOcrText;
+    private IScreenshotOverlayHost? _subscribedOverlayHost;
     private bool _overlayWindowRegisteredIgnored;
 
     private HoverSelectionEventArgs? _pendingHoverSelection;
@@ -423,11 +424,12 @@ public sealed class AppCoordinator : IDisposable
         if (enableOverlay)
         {
             overlayCts = ResetOverlayCts();
-            _activeOverlayScreenshot = overlayScreenshot;
+            _activeOverlayScreenshot = overlayScreenshot with { RawBgraBytes = null };
             _activeOverlayRegions = null;
             _activeOverlayOcrText = null;
             RegisterOverlayIgnoredWindowIfReady(overlayHost!);
             overlayHost!.ShowLoading(overlayScreenshot, isUpdatingExisting: false);
+            RegisterOverlayIgnoredWindowIfReady(overlayHost!);
             _popupWindow.ShowPopupAvoidingBounds(screenshot.CaptureBounds, focusSourceInput: false);
         }
         else
@@ -496,7 +498,23 @@ public sealed class AppCoordinator : IDisposable
     private IScreenshotOverlayHost? ResolveScreenshotOverlayHost()
     {
         _screenshotOverlayHost ??= _serviceProvider.GetService<IScreenshotOverlayHost>();
+        if (_screenshotOverlayHost is not null && !ReferenceEquals(_subscribedOverlayHost, _screenshotOverlayHost))
+        {
+            if (_subscribedOverlayHost is not null)
+            {
+                _subscribedOverlayHost.OverlayDismissed -= OnOverlayUserDismissed;
+            }
+
+            _screenshotOverlayHost.OverlayDismissed += OnOverlayUserDismissed;
+            _subscribedOverlayHost = _screenshotOverlayHost;
+        }
+
         return _screenshotOverlayHost;
+    }
+
+    private void OnOverlayUserDismissed(object? sender, EventArgs e)
+    {
+        EnqueueUi(DismissScreenshotOverlay);
     }
 
     private void RegisterOverlayIgnoredWindowIfReady(IScreenshotOverlayHost overlayHost)
@@ -569,6 +587,7 @@ public sealed class AppCoordinator : IDisposable
 
         RegisterOverlayIgnoredWindowIfReady(overlayHost);
         overlayHost.ShowLoading(screenshot, isUpdatingExisting: true);
+        RegisterOverlayIgnoredWindowIfReady(overlayHost);
 
         try
         {
@@ -738,12 +757,22 @@ public sealed class AppCoordinator : IDisposable
         }
 
         token.ThrowIfCancellationRequested();
+        var strippedScreenshot = screenshot.RawBgraBytes is null
+            ? screenshot
+            : screenshot with { RawBgraBytes = null };
+
         EnqueueUi(() =>
         {
             if (!_disposed && ReferenceEquals(_overlayCts, overlayCts) && !token.IsCancellationRequested)
             {
+                if (_activeOverlayScreenshot is { RawBgraBytes: not null } active)
+                {
+                    _activeOverlayScreenshot = active with { RawBgraBytes = null };
+                }
+
                 RegisterOverlayIgnoredWindowIfReady(overlayHost);
-                overlayHost.ShowTranslated(screenshot, backdrop);
+                overlayHost.ShowTranslated(strippedScreenshot, backdrop);
+                RegisterOverlayIgnoredWindowIfReady(overlayHost);
             }
         });
     }
@@ -2023,6 +2052,12 @@ public sealed class AppCoordinator : IDisposable
         _popupViewModel.PinStateChanged -= OnPopupPinStateChanged;
         _popupViewModel.OcrLanguageSelectionChanged -= OnOcrLanguageSelectionChanged;
         _popupViewModel.OcrContextCleared -= OnOcrContextCleared;
+
+        if (_subscribedOverlayHost is not null)
+        {
+            _subscribedOverlayHost.OverlayDismissed -= OnOverlayUserDismissed;
+            _subscribedOverlayHost = null;
+        }
 
         DismissScreenshotOverlay();
         if (_overlayWindowRegisteredIgnored && _screenshotOverlayHost is { WindowHandle: not 0 } registeredOverlay)

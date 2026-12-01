@@ -20,17 +20,25 @@
             x:Name="CompositeCaptureRoot"
             HorizontalAlignment="Stretch"
             VerticalAlignment="Stretch">
-            <Image
-                x:Name="BackdropImage"
+            <Viewbox
+                x:Name="OverlaySurfaceViewbox"
                 Stretch="Fill"
                 HorizontalAlignment="Stretch"
-                VerticalAlignment="Stretch" />
+                VerticalAlignment="Stretch">
+                <Grid x:Name="OverlayLogicalSurface">
+                    <Image
+                        x:Name="BackdropImage"
+                        Stretch="Fill"
+                        HorizontalAlignment="Stretch"
+                        VerticalAlignment="Stretch" />
 
-            <Canvas
-                x:Name="TranslatedBlocksCanvas"
-                HorizontalAlignment="Stretch"
-                VerticalAlignment="Stretch"
-                Visibility="Collapsed" />
+                    <Canvas
+                        x:Name="TranslatedBlocksCanvas"
+                        HorizontalAlignment="Stretch"
+                        VerticalAlignment="Stretch"
+                        Visibility="Collapsed" />
+                </Grid>
+            </Viewbox>
         </Grid>
 
         <!-- Subtle 1px accent frame border (outside CompositeCaptureRoot so copied images exclude UI chrome) -->
